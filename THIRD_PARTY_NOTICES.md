@@ -66,7 +66,7 @@ The Unitree G1 description (BSD-3-Clause) is downloaded by `tools/download_data.
 
 The only motion clips in this repository are the 56 kneeling and crawling clips in `assets/motions/kneel_crawl` (G1
 and their RP1 retargets). They are ours and released under this repository's MIT License. All other motion data are
-downloaded from their sources by `tools/download_data.sh` and `tools/data/build_library.sh` and are not redistributed:
+downloaded from their sources by `tools/download_data.sh`, `tools/download_hdmi.sh` and `tools/data/build_library.sh` and are not redistributed:
 
 - LAFAN1 (Ubisoft La Forge), as the G1 retarget of
   [lvhaidong/LAFAN1_Retargeting_Dataset](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset):

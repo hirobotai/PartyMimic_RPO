@@ -123,6 +123,8 @@ Every clip is public:
 | XtremeMotion, G1 | training (14 clips) | the curated motion subset of [Perkins729/OmniXtreme](https://github.com/Perkins729/OmniXtreme) | Apache-2.0 (the repository's license) |
 | MotionDecode | Loco / Mani / Dance / Ground tests (228 clips) | [CMRobot/MotionDecode](https://huggingface.co/datasets/CMRobot/MotionDecode), as packaged by [sim2real](https://github.com/EGalahad/sim2real) | non-commercial access terms |
 
+**RPO HDMI.** BONES-SEED SOMA Uniform BVH → RPO CSV (SOMA Retargeter, outside this repo) → `tools/data/hdmi/convert_rpo_soma.py` → 50 Hz qpos npz. Download and convert notes: [`docs/hdmi.md`](docs/hdmi.md). `bash tools/download_hdmi.sh` fetches `soma_uniform.tar.gz`; it does not store tokens.
+
 **G1 library.** `tools/data/build_library.sh g1` builds it from the sources (23.5 GB BONES-SEED download; accept
 its terms on Hugging Face and log in with `hf auth login` or set `HF_TOKEN`):
 
