@@ -1,6 +1,6 @@
 """RoboParty RPO (23 DoF) for PartyMimic, reading any4hdmi qpos motions.
 
-MJCF / PD / default pose follow mimic-lite ``mimic_lite.assets.rpo``. HDMI clips are
+MJCF / URDF / meshes live in ``assets/rpo``. HDMI clips are
 ``qpos`` (T, 30) = root xyz + wxyz + 23 joints at 50 Hz.
 """
 
@@ -20,6 +20,7 @@ REPO = Path(__file__).resolve().parents[3]
 RPO_ROOT = REPO / "assets" / "rpo"
 MJCF_PATH = RPO_ROOT / "mjcf" / "rpo.xml"
 MESH_DIR = RPO_ROOT / "meshes"
+URDF_PATH = RPO_ROOT / "urdf" / "rpo.urdf"
 HDMI_DIR = Path(os.environ["HDMI"]) if os.environ.get("HDMI") else REPO / "data" / "rpo_hdmi"
 
 JOINT_NAMES = (

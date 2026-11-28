@@ -58,6 +58,17 @@ PYTHONPATH=src python tools/data/hdmi/convert_rpo_csv.py \
 
 Optional remux to lean BeyondMimic npz (not used for RPO train): `tools/data/hdmi_qpos_to_lean.py`.
 
+## Robot description (in this repo)
+
+RPO files live under `assets/rpo/` (Roboparty product description):
+
+- `mjcf/rpo.xml` — simulated model (PartyMimic / MuJoCo Warp)
+- `urdf/rpo.urdf` — URDF, meshes via `../meshes/*.STL`
+- `meshes/*.STL`
+- `mjcf/rpo_terrain.xml`, `mjcf/rpo_stairs.xml`, `terrain_assets/`
+
+No G1/RP1 policy weights (`.pt`) are shipped.
+
 ## Train
 
 ```bash

@@ -69,6 +69,8 @@ parser.add_argument("--act_lag", type=str, default="1,4",
                     help="min,max command lag in physics substeps (5 ms), drawn per control step and env in training "
                          "(0,0 = off); without it the policy amplifies the latency of a topic-based deployment stack")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+parser.add_argument("--eager", action="store_true",
+                    help="skip torch.compile and CUDA graphs (smoke / stress only; much slower per step)")
 # ---- reward and resets ----
 parser.add_argument("--std_scale", type=float, default=0.35,
                     help="training reward only: scale of the body / root position and orientation kernel widths "
@@ -225,6 +227,9 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.manual_seed(args.seed)
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
+if args.eager:
+    torch.compile = lambda fn, *a, **k: fn  # identity: skip inductor
+    print("eager: torch.compile and CUDA graphs off", flush=True)
 dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 os.makedirs(args.log_dir, exist_ok=True)
@@ -604,6 +609,8 @@ class Graphed:
         self.fn, self.ready, self.warmup, self.calls, self.graph, self.out = fn, ready, warmup, 0, None, None
 
     def __call__(self):
+        if args.eager:
+            return self.fn()
         if self.graph is None and not self.ready():
             return self.fn()
         self.calls += 1
@@ -954,7 +961,7 @@ def collect_graphed_step():
         CG.update(obs_hist=obs_hist.clone(), f=env.f.clone(), ep_step=env.ep_step.clone(), a_prev=env.a_prev.clone())
         env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
     CG["calls"] += 1
-    if CG["calls"] <= 3:  # warmup on the default stream (Warp's own stream orders with it implicitly)
+    if args.eager or CG["calls"] <= 3:  # warmup on the default stream (Warp's own stream orders with it implicitly)
         out = _collect_core()
     elif "graph" not in CG:
         torch.cuda.synchronize()

@@ -1,4 +1,8 @@
-# PartyMimic
+# PartyMimic (RPO HDMI)
+
+Public tree: [hirobotai/PartyMimic_RPO](https://github.com/hirobotai/PartyMimic_RPO). Adds RoboParty **RPO** (23-DoF) training from any4hdmi qpos. Robot MJCF/URDF/meshes are in [`assets/rpo`](assets/rpo). Data download and convert: [`docs/hdmi.md`](docs/hdmi.md). This tree does **not** ship policy weights or training logs.
+
+Upstream method (G1 / RP1): [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic).
 
 <p align="center">
   <a href="https://roboparty.github.io/PartyMimic/"><img src="docs/static/cover.gif" width="100%" alt="PartyMimic: a general, fast-to-train humanoid low-level controller, built for agents"></a>
@@ -10,8 +14,8 @@
 **General humanoid motion tracking in minutes on one GPU.** PartyMimic trains one whole-body tracking policy for a
 41 h motion library on a single RTX 4090 and tracks motions it has never seen, on two humanoids (Unitree G1 and
 RoboParty RP1). This repository is the method: the training code, the data recipe (public datasets plus our own
-kneeling and crawling clips, shipped here), the RP1 retargeting, the diversity analysis and the evaluation. Two
-trained checkpoints are included.
+kneeling and crawling clips, shipped here), the RP1 retargeting, the diversity analysis and the evaluation.
+This public RPO tree does not include the upstream G1/RP1 `.pt` checkpoints.
 
 - **Fast:** 28 min of training on 1× RTX 4090 (24 GB).
 - **Diverse data:** 41 h from LAFAN1, a diversity-selected 10k subset of BONES-SEED, KungfuAthlete, XtremeMotion and

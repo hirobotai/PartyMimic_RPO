@@ -7,10 +7,10 @@ MUJOCO_LOG.TXT
 
 # third-party data (downloaded by tools/download_data.sh) and generated assets
 /data
-# training runs: checkpoints, logs
+# training runs, logs, and policy weights (this public tree does not ship .pt)
 logs/
 *.pt
-!checkpoints/*.pt
+checkpoints/
 # rendered videos and recorded trajectories (derived from CC BY-NC-ND LAFAN1 motions)
 *.mp4
 !docs/static/videos/*.mp4

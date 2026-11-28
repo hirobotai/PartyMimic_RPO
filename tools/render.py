@@ -21,6 +21,9 @@ def two_robot_xml(robot: RobotSpec, clean: bool = False, ghost_alpha: float = 0.
     xml = open(robot.mjcf_path).read()
     mjcf_dir = os.path.dirname(os.path.abspath(robot.mjcf_path))
     xml = re.sub(r'meshdir="([^"]*)"', lambda m: 'meshdir="' + os.path.join(mjcf_dir, m.group(1)) + '/"', xml)
+    # robot MJCFs (RPO) already ship a ground plane; a second infinite floor z-fights into white horizon bands
+    xml = re.sub(r'<geom[^>]*name="ground"[^/]*/>', "", xml)
+    xml = re.sub(r'<geom[^>]*name="floor"[^/]*/>', "", xml)
     body = xml[xml.index(f'<body name="{robot.tracked_bodies[0]}"') : xml.index("</worldbody>")]
     ghost = re.sub(r' name="([^"]+)"', r' name="ref_\1"', body)
     ghost_rgb = "0.12 0.47 0.98" if white else "0.35 0.65 1.0"
@@ -83,8 +86,7 @@ def main():
     model = mujoco.MjModel.from_xml_string(two_robot_xml(robot, a.clean or a.white, a.ghost_alpha, a.white))
     model.vis.headlight.ambient[:] = 0.45
     model.vis.headlight.diffuse[:] = 0.55
-    if a.white:  # no haze band at the horizon
-        model.vis.map.haze = 0.0
+    model.vis.map.haze = 0.0  # default haze paints a white band on infinite floors
     data = mujoco.MjData(model)
     renderer = mujoco.Renderer(model, a.height, a.width)
     cam = mujoco.MjvCamera()

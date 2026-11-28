@@ -52,7 +52,7 @@ class MotionLib:
         self.device = device
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         if len(files) >= 64 and getattr(load_motion, "__name__", "") in ("load_hdmi", "load_npz"):
-            with Pool(min(32, os.cpu_count() or 8)) as pool:
+            with Pool(min(8, os.cpu_count() or 8)) as pool:
                 loaded = pool.map(load_motion, files, chunksize=64)
         else:
             loaded = [load_motion(f) for f in files]
