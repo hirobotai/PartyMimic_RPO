@@ -1,4 +1,6 @@
-# RPO HDMI data
+# RPO HDMI 数据下载
+
+端到端流程（训练 / 评估 / 机器路径）见 [`rpo_pipeline.md`](rpo_pipeline.md)。下文只写 **BONES-SEED 怎么下、怎么转成 qpos**。
 
 PartyMimic trains RPO from **any4hdmi qpos** (`manifest.json` + `motions/**/*.npz`, `qpos` shape `(T, 30)` = root xyz + wxyz + 23 joints, 50 Hz). It does **not** redistribute BONES-SEED. Accept the [BONES-SEED license](https://bones.studio/info/seed-license) on the dataset page before downloading.
 
