@@ -577,6 +577,8 @@ def sample_valid_starts(B: int):
     s, h = buffer.sample_starts((4 if lp else 2) * B, Hh)
     f = s["f"]
     ok = f + HZ <= motion.clip_end[motion.clip_id[f]]
+    if getattr(motion, "paged", False):
+        ok = ok & motion.clip_is_cached(motion.clip_id[f])
     if lp:  # B starts without replacement, probability ~ target share / data share of their group (Gumbel top-k)
         gum = -torch.log(-torch.log(torch.rand(f.shape, device=f.device).clamp(1e-20, 1 - 1e-7)))
         key = torch.where(ok, ALLOC.start_weight(f).log() + gum, torch.full_like(gum, -1e9))
@@ -1020,6 +1022,9 @@ def _to_device(obj, d: str):
             setattr(out, k, v.to(d))
         elif isinstance(v, (list, tuple)) and v and all(torch.is_tensor(x) for x in v):
             setattr(out, k, type(v)(x.to(d) for x in v))
+    if getattr(out, "paged", False) and hasattr(out, "_bind_paged_views"):
+        out.device = d
+        out._bind_paged_views()
     return out
 
 
@@ -1107,6 +1112,7 @@ def learner_namespace():
 
     kin_l = Kinematics(robot, ldev)
     motion_l = _to_device(motion, ldev)
+    motion_l.kin = kin_l
     motion_l.__dict__.pop("goal", None)  # the compiled method of the actor's copy
     motion_l.device = ldev
     motion_l.goal = torch.compile(motion_l.goal)
@@ -1272,6 +1278,10 @@ for it in range(start_it, args.iterations):
     if args.pipeline:
         PIPE.recv_pi()
     collect(n, stats)
+    if getattr(motion, "paged", False):
+        motion.replenish(64, keep=env.f)
+        if args.pipeline:
+            motion.mirror_cache(PL["motion"])
     if PROFILE:
         torch.cuda.synchronize()
         PROF_T["collect"] += time.perf_counter() - _t

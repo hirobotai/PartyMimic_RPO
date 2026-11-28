@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import time
 from multiprocessing import Pool
 from pathlib import Path
 from typing import Callable
@@ -20,6 +21,7 @@ from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, ya
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
 LAZY_FK_FRAMES = 20_000_000  # above this many frames the tracked-body states are not stored (PM_LAZY_FK=0/1 forces)
+PAGE_FILES = 4096  # more clips than this: GPU cache + sample the full file list (PM_MOTION_PAGE=0/1 forces)
 
 
 GOAL_Q_OFFSET = 15  # index of the joint positions q(f+1) in the goal vector (first future frame: dp 3, rot 6, v 3, w 3, then q)
@@ -50,7 +52,15 @@ def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
 class MotionLib:
     def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays]):
         self.device = device
+        self.files = list(files)
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
+        self.load_motion = load_motion
+        self.kin = kin
+        self.paged = False
+        page = os.environ.get("PM_MOTION_PAGE")
+        if page == "1" or (page != "0" and len(files) >= PAGE_FILES):
+            self._init_paged(files, load_motion, kin, device)
+            return
         if len(files) >= 64 and getattr(load_motion, "__name__", "") in ("load_hdmi", "load_npz"):
             with Pool(min(8, os.cpu_count() or 8)) as pool:
                 loaded = pool.map(load_motion, files, chunksize=64)
@@ -130,9 +140,179 @@ class MotionLib:
         self.frame_bin = torch.searchsorted(self.bin_start, fr, right=True) - 1
         del fr
 
+    def _init_paged(self, files: list[str], load_motion: Callable[[str], MotionArrays], kin: Kinematics, device: str) -> None:
+        """Keep the full clip list; put a GPU cache of clips and draw resets from that cache, which is refilled
+        from the full list (``replenish``). Avoids concatenating tens of millions of frames onto the GPU."""
+        self.paged = True
+        self.lazy_fk = True
+        lens = _clip_lengths(files)
+        self.clip_len = torch.tensor(lens, dtype=torch.long, device=device)
+        self.clip_start = torch.cumsum(
+            torch.cat((torch.zeros(1, dtype=torch.long), torch.tensor(lens[:-1], dtype=torch.long))), 0
+        ).to(device)
+        self.clip_end = self.clip_start + self.clip_len - 1
+        self.num_frames = int(self.clip_len.sum().item())
+        self.clip_id = _SearchIndex(self.clip_start)
+        p0, quat0, j0, fps0 = load_motion(files[0])
+        j0 = np.asarray(j0)
+        J = int(j0.shape[-1])
+        pad = int(os.environ.get("PM_MOTION_PAD", "0")) or int(np.quantile(lens, 0.95))
+        pad = int(max(64, min(pad, int(np.max(lens)), 2048)))
+        bytes_f = (3 + 9 + 3 + 3 + J + J + 3 + 3 + 1) * 4
+        budget = float(os.environ.get("PM_MOTION_CACHE_MB", "1200")) * (1 << 20)
+        n_slots = int(os.environ.get("PM_MOTION_CACHE_SLOTS", "0")) or max(1024, int(budget / (pad * bytes_f)))
+        n_slots = int(min(n_slots, len(files)))
+        self._pad, self._n_slots = pad, n_slots
+        self._slot_clip = torch.full((n_slots,), -1, dtype=torch.long, device=device)
+        self._slot_tick = torch.zeros(n_slots, dtype=torch.long, device=device)
+        self._clip_slot = torch.full((len(files),), -1, dtype=torch.long, device=device)
+        self._tick = 1
+        z = lambda *s, **k: torch.zeros(*s, device=device, **k)  # noqa: E731
+        self._c_root_p, self._c_root_R = z(n_slots, pad, 3), z(n_slots, pad, 3, 3)
+        self._c_root_v, self._c_root_w = z(n_slots, pad, 3), z(n_slots, pad, 3)
+        self._c_q, self._c_qd = z(n_slots, pad, J), z(n_slots, pad, J)
+        self._c_v_local, self._c_w_local = z(n_slots, pad, 3), z(n_slots, pad, 3)
+        self._c_gz = z(n_slots, pad)
+        self.root_p, self.root_R = _PagedAttr(self, "_c_root_p"), _PagedAttr(self, "_c_root_R")
+        self.root_v, self.root_w = _PagedAttr(self, "_c_root_v"), _PagedAttr(self, "_c_root_w")
+        self.q, self.qd = _PagedAttr(self, "_c_q"), _PagedAttr(self, "_c_qd")
+        self.root_v_local, self.root_w_local = _PagedAttr(self, "_c_v_local"), _PagedAttr(self, "_c_w_local")
+        self.root_gz = _PagedAttr(self, "_c_gz")
+        self.body_p, self.body_R, self.body_v, self.body_w = (_LazyBodies(self, k) for k in range(4))
+        bin_clip, bin_start = [], []
+        cs = self.clip_start.tolist()
+        for c, n in enumerate(lens):
+            nb = int(np.ceil(n / BIN_FRAMES))
+            for b in range(nb):
+                bin_clip.append(c)
+                bin_start.append(int(cs[c]) + b * BIN_FRAMES)
+        self.bin_clip = torch.tensor(bin_clip, dtype=torch.long, device=device)
+        self.bin_start = torch.tensor(bin_start, dtype=torch.long, device=device)
+        self.num_bins = len(bin_start)
+        self.frame_bin = _SearchIndex(self.bin_start)
+        g = torch.Generator()
+        g.manual_seed(int(os.environ.get("PM_MOTION_SEED", "0")))
+        pick = torch.randperm(len(files), generator=g)[:n_slots].tolist()
+        t0 = time.time()
+        for slot, cid in enumerate(pick):
+            self._page_in(cid, slot)
+            if (slot + 1) % 256 == 0 or slot + 1 == n_slots:
+                print(f"motion cache: filled {slot + 1}/{n_slots} in {time.time() - t0:.0f}s", flush=True)
+        print(f"motion cache: {len(files)} clips, {self.num_frames} frames, {n_slots} GPU slots x {pad} "
+              f"({n_slots * pad * bytes_f / (1 << 20):.0f} MB)", flush=True)
+
+    def _bind_paged_views(self) -> None:
+        self.clip_id = _SearchIndex(self.clip_start)
+        self.frame_bin = _SearchIndex(self.bin_start)
+        self.root_p, self.root_R = _PagedAttr(self, "_c_root_p"), _PagedAttr(self, "_c_root_R")
+        self.root_v, self.root_w = _PagedAttr(self, "_c_root_v"), _PagedAttr(self, "_c_root_w")
+        self.q, self.qd = _PagedAttr(self, "_c_q"), _PagedAttr(self, "_c_qd")
+        self.root_v_local, self.root_w_local = _PagedAttr(self, "_c_v_local"), _PagedAttr(self, "_c_w_local")
+        self.root_gz = _PagedAttr(self, "_c_gz")
+        self.body_p, self.body_R, self.body_v, self.body_w = (_LazyBodies(self, k) for k in range(4))
+
+    def _clip_of(self, f: torch.Tensor) -> torch.Tensor:
+        return torch.searchsorted(self.clip_start, f.reshape(-1), right=True).sub_(1).reshape(f.shape)
+
+    def clip_is_cached(self, c: torch.Tensor) -> torch.Tensor:
+        return self._clip_slot[c] >= 0
+
+    def _gather(self, name: str, f: torch.Tensor) -> torch.Tensor:
+        buf = getattr(self, name)
+        c = self._clip_of(f)
+        slot = self._clip_slot[c]
+        loc = (f - self.clip_start[c]).clamp(0, self._pad - 1)
+        return buf[slot.reshape(-1), loc.reshape(-1)].reshape((*f.shape, *buf.shape[2:]))
+
+    def _page_in(self, cid: int, slot: int | None = None) -> int:
+        if int(self._clip_slot[cid]) >= 0:
+            return int(self._clip_slot[cid])
+        if slot is None:
+            slot = int(self._slot_tick.argmin().item())
+            old = int(self._slot_clip[slot])
+            if old >= 0:
+                self._clip_slot[old] = -1
+        p, quat, j, src_fps = self.load_motion(self.files[cid])
+        p, quat, j = (torch.as_tensor(x, dtype=torch.float32) for x in (p, quat, j))
+        if abs(float(src_fps) * CONTROL_DT - 1.0) >= 1e-6:
+            T_src = p.shape[0]
+            n = int(np.floor((T_src - 1) / float(src_fps) / CONTROL_DT)) + 1
+            t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * float(src_fps)
+            i0 = torch.clamp(t.floor().long(), max=T_src - 2)
+            a = (t - i0.float()).clamp(0, 1)
+            p = p[i0] * (1 - a[:, None]) + p[i0 + 1] * a[:, None]
+            j = j[i0] * (1 - a[:, None]) + j[i0 + 1] * a[:, None]
+            quat = quat_slerp(quat[i0], quat[i0 + 1], a)
+        n = min(int(p.shape[0]), self._pad)
+        p, quat, j = p[:n], quat[:n], j[:n]
+        R = quat_to_mat(quat)
+        v, qd = _gradient(p, CONTROL_DT), _gradient(j, CONTROL_DT)
+        w = torch.zeros_like(p)
+        if n >= 3:
+            w[1:-1] = so3_log(R[2:] @ R[:-2].transpose(-1, -2)) / (2 * CONTROL_DT)
+        if n >= 2:
+            w[0] = so3_log(R[1] @ R[0].T) / CONTROL_DT
+            w[-1] = so3_log(R[-1] @ R[-2].T) / CONTROL_DT
+        Rt = R.transpose(-1, -2)
+        sl = slice(0, n)
+        d = self.device
+        self._c_root_p[slot, sl] = p.to(d)
+        self._c_root_R[slot, sl] = R.to(d)
+        self._c_root_v[slot, sl] = v.to(d)
+        self._c_root_w[slot, sl] = w.to(d)
+        self._c_q[slot, sl] = j.to(d)
+        self._c_qd[slot, sl] = qd.to(d)
+        self._c_v_local[slot, sl] = (Rt @ v.unsqueeze(-1)).squeeze(-1).to(d)
+        self._c_w_local[slot, sl] = (Rt @ w.unsqueeze(-1)).squeeze(-1).to(d)
+        self._c_gz[slot, sl] = R[:, 2, 2].to(d)
+        self._slot_clip[slot] = cid
+        self._clip_slot[cid] = slot
+        self._slot_tick[slot] = self._tick
+        return slot
+
+    def replenish(self, n: int = 64, keep: torch.Tensor | None = None) -> None:
+        """Replace unused GPU slots with fresh clips drawn from the full file list."""
+        if not self.paged or n <= 0:
+            return
+        pinned = set()
+        if keep is not None and keep.numel():
+            pinned.update(self._clip_of(keep).detach().unique().cpu().tolist())
+        n_files = len(self.files)
+        ticks = self._slot_tick.detach().cpu().tolist()
+        clips = self._slot_clip.detach().cpu().tolist()
+        order = sorted(range(self._n_slots), key=lambda s: ticks[s])
+        self._tick += 1
+        swapped = 0
+        for slot in order:
+            if swapped >= n:
+                break
+            old = int(clips[slot])
+            if old in pinned:
+                continue
+            cid = int(torch.randint(n_files, (1,)).item())
+            if int(self._clip_slot[cid]) >= 0:
+                continue
+            if old >= 0:
+                self._clip_slot[old] = -1
+                self._slot_clip[slot] = -1
+            self._page_in(cid, slot)
+            swapped += 1
+
+    def mirror_cache(self, other: "MotionLib") -> None:
+        if not self.paged or other is self:
+            return
+        for k in ("_slot_clip", "_slot_tick", "_clip_slot", "_c_root_p", "_c_root_R", "_c_root_v", "_c_root_w",
+                  "_c_q", "_c_qd", "_c_v_local", "_c_w_local", "_c_gz"):
+            getattr(other, k).copy_(getattr(self, k))
+        other._tick = self._tick
+        other._pad, other._n_slots = self._pad, self._n_slots
+        other.paged = True
+
     def bin_features(self) -> torch.Tensor:
         """(num_bins, 5) per 1 s bin of the reference: root height mean and std, log(1 + horizontal root speed),
         |yaw rate|, log(1 + joint speed norm)."""
+        if self.paged:
+            raise RuntimeError("bin_features needs the resident library")
         fb, nb = self.frame_bin, self.num_bins
         cnt = torch.zeros(nb, device=self.device).index_add_(0, fb, torch.ones_like(fb, dtype=torch.float32))
         mean = lambda x: torch.zeros(nb, device=self.device).index_add_(0, fb, x) / cnt  # noqa: E731
@@ -171,6 +351,8 @@ class MotionLib:
         q-quantile of that foot's height in the clip) + margin, and horizontal speed below vmax. A fixed 4.5 cm
         threshold misses most stance frames of clips whose retargeted feet sit ~1 cm higher (LAFAN1 subject1:
         floor ~4.5 cm against ~3.5 cm for the others)."""
+        if self.paged:
+            return
         z, vh = [], []
         with torch.no_grad():
             for s in range(0, self.num_frames, 65536):
@@ -297,6 +479,56 @@ def _hdmi_motion_files(path: str) -> list[str] | None:
         except OSError:
             return None
     return None
+
+
+class _SearchIndex:
+    """clip_id[f] / frame_bin[f] without a dense (num_frames,) table."""
+
+    def __init__(self, starts: torch.Tensor):
+        self.starts = starts
+
+    def __getitem__(self, f: torch.Tensor) -> torch.Tensor:
+        return torch.searchsorted(self.starts, f.reshape(-1), right=True).sub_(1).reshape(f.shape)
+
+
+class _PagedAttr:
+    def __init__(self, lib: MotionLib, name: str):
+        self.lib, self.name = lib, name
+
+    def __getitem__(self, f: torch.Tensor) -> torch.Tensor:
+        return self.lib._gather(self.name, f)
+
+    @property
+    def shape(self):
+        buf = getattr(self.lib, self.name)
+        return (self.lib.num_frames, *buf.shape[2:])
+
+    def cpu(self):
+        raise RuntimeError("paged MotionLib: materialize a clip through gather, not .cpu() on the whole library")
+
+
+def _hdmi_len(path: str) -> int:
+    with np.load(path) as z:
+        q = z["qpos"] if "qpos" in z.files else z["joint_pos"]
+        return int(np.asarray(q).shape[0])
+
+
+def _clip_lengths(files: list[str]) -> np.ndarray:
+    root = Path(files[0]).resolve()
+    for p in root.parents:
+        if (p / "motions").is_dir() or (p / "manifest.json").is_file():
+            cache = p / ".pm_clip_len.npy"
+            break
+    else:
+        cache = Path(files[0]).resolve().parent / ".pm_clip_len.npy"
+    if cache.is_file():
+        arr = np.load(cache)
+        if arr.shape[0] == len(files):
+            return arr
+    with Pool(min(8, os.cpu_count() or 8)) as pool:
+        lens = np.asarray(pool.map(_hdmi_len, files, chunksize=64), dtype=np.int32)
+    np.save(cache, lens)
+    return lens
 
 
 def _gradient(x: torch.Tensor, dt: float) -> torch.Tensor:

@@ -182,7 +182,7 @@ class TrackingSim:
         # --div_k: the uniform share of the reset distribution by motion diversity instead of duration: k-means
         # clusters of the bins' motion features, cluster mass ~ (bins in the cluster)^div_tau, uniform inside
         self.div_p = None
-        if div_k > 0:
+        if div_k > 0 and not getattr(motion, "paged", False):
             lab = motion.bin_clusters(div_k)
             n_c = torch.bincount(lab, minlength=div_k).float()
             mass = torch.where(n_c > 0, n_c.clamp(min=1) ** div_tau, torch.zeros_like(n_c))
@@ -215,6 +215,16 @@ class TrackingSim:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
+        if getattr(m, "paged", False):
+            slot = torch.randint(0, m._n_slots, (n,), device=self.device)
+            c = m._slot_clip[slot]
+            start = m.clip_start[c]
+            end = torch.minimum(m.clip_end[c], start + m._pad - 1)
+            span = (end - start).clamp(min=1)
+            f = start + (torch.rand(n, device=self.device) * span.float()).long()
+            f = torch.minimum(f, end - 1)
+            bins = m.frame_bin[f]
+            return f, bins
         soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
         if gate is None:
             self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
