@@ -68,7 +68,7 @@ bash tools/download_hdmi.sh --file soma_uniform.tar.gz --out-dir /path/to/seed -
 
 更细的源、体积、`g1.tar.gz`：[`docs/hdmi.md`](hdmi.md)。
 
-BVH → RPO CSV 需要本机的 SOMA Retargeter，不在这个 git 里。CSV 表头在帧号和 6 列根之后必须等于 `JOINT_NAMES`。
+BVH → RPO CSV 用 SOMA Retargeter，不在这个 git 里。CSV 表头在帧号和 6 列根之后必须等于 `JOINT_NAMES`。
 
 ## 转 HDMI、过滤、抽子集
 
@@ -86,39 +86,30 @@ PYTHONPATH=src python tools/data/hdmi/make_subset.py \
   --out /path/to/hdmi/soma_tiny --n 16
 ```
 
-`filter_hdmi.py`：有限、形状 `(T,30)`、关节相邻差 ≤ 0.5 rad（本地 `soma_uniform_clean` 约 1.7 万条）。  
+`filter_hdmi.py`：有限、形状 `(T,30)`、关节相邻差 ≤ 0.5 rad。  
 全量 `soma_uniform` 大约 14 万条；lazy FK 显存随帧数涨，显存不够就用 clean 或 tiny。
 
 ## 训练
 
 ```bash
-# 冒烟 / 先编译（tiny）
-HDMI=/path/to/hdmi/soma_tiny \
-  TORCHINDUCTOR_COMPILE_THREADS=8 \
-  bash scripts/train_rpo.sh logs/rpo_tiny --pipeline --num_envs 128 --warmup_steps 8 \
-  --iterations 80 --ckpt_every 80 --log_every 10
+HDMI=/path/to/hdmi/soma_uniform_clean bash scripts/train_rpo.sh logs/rpo --pipeline
 
 # 续训：last.pt 带 world model / policy / critic / 三个 optimizer
-HDMI=/path/to/hdmi/soma_tiny \
-  TORCHINDUCTOR_COMPILE_THREADS=8 \
-  bash scripts/train_rpo.sh logs/rpo_tiny --pipeline --num_envs 4096 --pi_batch 4096 --wm_batch 4096 \
-  --warmup_steps 8 --resume logs/rpo_tiny/last.pt --iterations 800 --ckpt_every 200 --log_every 10
+HDMI=/path/to/hdmi/soma_uniform_clean bash scripts/train_rpo.sh logs/rpo \
+  --pipeline --resume logs/rpo/last.pt --iterations 12000
 ```
 
-`scripts/train_rpo.sh` 已带 `--amp none --num_envs 256 --wrist_* 0`。
+`scripts/train_rpo.sh` 默认 `--amp none`、`--wrist_* 0`。支持 bf16 的卡可再传 `--amp bf16`。`num_envs` / batch 按显存自行加大。
 
 | 开关 | 作用 |
 |---|---|
-| `--pipeline` | 作者双卡：cuda:0 采集+世界模型，cuda:1 策略+critic，晚 1 个 iteration；卡间拷贝走 pinned host memory |
-| `--eager` | 关掉 `torch.compile` 和 CUDA graph，只适合压力测试 |
+| `--pipeline` | 作者可选双卡：cuda:0 采集+世界模型，cuda:1 策略+critic，晚 1 个 iteration |
+| `--eager` | 关掉 `torch.compile` 和 CUDA graph，只适合短测 |
 | `--resume last.pt` | 续权重和优化器。`ckpt_*.pt` 往往只有策略，不能 `--init` 当完整 ckpt |
-| `TORCHINDUCTOR_COMPILE_THREADS` | inductor 编译线程数，按机器内存自行设置 |
 
 作者论文配方是单卡、默认环境数、不强制 `--pipeline`。`--pipeline` 用来叠采集和策略更新，不是为了两边显存均分。
 
-`torch.compile` 的 CUDA graph **不能**写进 `last.pt`。AOTAutograd 缓存跨进程序列化会失败，**新进程几乎都要再编译**。正式长训不要加 `--eager`。
-
-编译期不要并行开多个训练进程。
+`torch.compile` 的 CUDA graph **不能**写进 `last.pt`。AOTAutograd 缓存跨进程序列化可能失败，换进程后往往会再编译。正式长训不要加 `--eager`。编译期不要并行开多个训练进程。
 
 ## 评估 / 部署 / 看视频
 
@@ -131,6 +122,4 @@ HDMI=/path/to/hdmi/soma_tiny bash scripts/eval_rpo.sh logs/rpo_tiny
 
 ## Git
 
-
-
-`origin` = 本仓库；`upstream` = 作者仓库（只拉不推）。
+本仓库与上游 [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic) 没有共同 commit。`origin` 指向本仓库，`upstream` 指向作者仓库（只拉不推）。

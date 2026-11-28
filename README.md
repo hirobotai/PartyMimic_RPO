@@ -18,7 +18,7 @@
 # 1) 人体 BVH（需自行接受 BONES-SEED 许可；不要把密钥写进仓库）
 bash tools/download_hdmi.sh --file soma_uniform.tar.gz --out-dir /path/to/seed --extract
 
-# 2) BVH → RPO CSV：本机 SOMA Retargeter（本 git 外）
+# 2) BVH → RPO CSV：SOMA Retargeter（本 git 外）
 
 # 3) CSV → HDMI qpos
 PYTHONPATH=src python tools/data/hdmi/convert_rpo_soma.py \
