@@ -51,6 +51,11 @@ class Kinematics:
         self.off_R = quat_to_mat(torch.tensor(np.array(offs_R), dtype=torch.float32, device=device))
         self.tracked_idx = [bodies.index(n) for n in tracked]
         self.num_bodies = len(bodies)
+        off = np.zeros((len(tracked), 3), dtype=np.float32)
+        for j, n in enumerate(tracked):
+            if n in robot.tracked_offsets:
+                off[j] = robot.tracked_offsets[n]
+        self.tracked_off = torch.tensor(off, dtype=torch.float32, device=device)
         # joint limits (in joint_names order)
         lo, hi = np.zeros(robot.num_joints), np.zeros(robot.num_joints)
         for j in range(m.njnt):
@@ -83,12 +88,15 @@ class Kinematics:
             vi = V[par] + torch.cross(W[par], pi - P[par], dim=-1)
             P[i], Rs[i], V[i], W[i] = pi, Ri, vi, wi
         idx = range(self.num_bodies) if all_bodies else self.tracked_idx
-        return (
-            torch.stack([P[i] for i in idx], -2),
-            torch.stack([Rs[i] for i in idx], -3),
-            torch.stack([V[i] for i in idx], -2),
-            torch.stack([W[i] for i in idx], -2),
-        )
+        bp = torch.stack([P[i] for i in idx], -2)
+        bR = torch.stack([Rs[i] for i in idx], -3)
+        bv = torch.stack([V[i] for i in idx], -2)
+        bw = torch.stack([W[i] for i in idx], -2)
+        if not all_bodies:
+            tip = mv3(bR, self.tracked_off)
+            bp = bp + tip
+            bv = bv + torch.cross(bw, tip, dim=-1)
+        return bp, bR, bv, bw
 
     def pose(self, R, q, tracked: list[int]):
         """Positions relative to the root and rotations of the tracked bodies ``tracked`` (indices into tracked_idx)
@@ -109,4 +117,7 @@ class Kinematics:
             P[i] = P[par] + mv3(Rs[par], self.off_p[i])
             Rs[i] = mm3(R_off, axis_angle_to_mat(self.axes[i], q[..., self.joint_idx[i]]))
         idx = [self.tracked_idx[t] for t in tracked]
-        return torch.stack([P[i] for i in idx], -2), torch.stack([Rs[i] for i in idx], -3)
+        bp = torch.stack([P[i] for i in idx], -2)
+        bR = torch.stack([Rs[i] for i in idx], -3)
+        off = self.tracked_off[list(tracked)]
+        return bp + mv3(bR, off), bR

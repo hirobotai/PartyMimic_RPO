@@ -31,6 +31,7 @@ from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
 from partymimic.networks import Policy, check_pruned, policy_kwargs
+from partymimic.token import policy_reference
 from partymimic.robot import get_robot
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -39,7 +40,7 @@ _run_args = json.load(open(os.path.join(args.run_dir, "args.json"))) if os.path.
 robot = get_robot(args.robot or _run_args.get("robot", "g1"))
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(_run_args.get("motion_dir") or robot.motion_dir, robot, kin, dev)  # the run's own motion set
-motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies)
+motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, joint_names=robot.joint_names)
 check_pruned(_run_args, nets_only=True, what=args.run_dir)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
@@ -74,10 +75,10 @@ def evaluate_group(env: TrackingSim, cks: list[dict]) -> list[dict]:
     while not bool(env.done_eval.all()):
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        g = motion.goal(env.f, K)
+        ids = torch.arange(N, device=dev)
         for m, pi in enumerate(pis):
             sl = slice(m * C, (m + 1) * C)
-            a[sl] = pi(hist[sl], g[sl])
+            a[sl] = pi(hist[sl], policy_reference(pi, motion, env.f[sl], K, ids[sl]))
         alive = ~env.done_eval.clone()
         out = env.step(a)
         ret += torch.where(alive, out["r"], 0.0)

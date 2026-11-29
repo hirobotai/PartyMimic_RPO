@@ -152,6 +152,8 @@ def load(ckpt: str) -> tuple[Policy, dict]:
     P = 3 * len(SPEC.joint_names) + 6
     if a.get("wm_contact", 0) or a.get("pi_arch", "mlp") != "mlp":
         raise SystemExit("unsupported policy architecture")
+    if a.get("token"):
+        raise SystemExit("token checkpoint: python tools/export_onnx.py --ckpt <pt> --out <onnx> (obs_history + motion_token)")
     widths = lambda key, default: tuple(int(x) for x in a.get(key, default).split(","))  # noqa: E731
     J = len(SPEC.joint_names)
     K = a["goal_frames"]
@@ -257,10 +259,10 @@ def main() -> None:
         raise SystemExit(f"no motions in {md} for the export checks; set MOTION_DIR")
     motion = MotionLib([str(f) for f in files], kin, "cpu", loader)
     if sparse5:
-        motion.set_interface("sparse5", SPEC.tracked_bodies)
+        motion.set_interface("sparse5", SPEC.tracked_bodies, joint_names=SPEC.joint_names)
         export_sparse5(pi, args, motion, kin, Path(a.out))
         return
-    motion.set_interface("joint", SPEC.tracked_bodies, err)
+    motion.set_interface("joint", SPEC.tracked_bodies, err, SPEC.joint_names)
     q0 = SPEC.default_joint_pos_list()
     dep = DeployBlink(pi, H, K, J, err, kin, motion.kp, q0).eval()
     mdp = MDP(kin, motion, torch.tensor(q0), 0)

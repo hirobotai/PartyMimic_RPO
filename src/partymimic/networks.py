@@ -313,7 +313,8 @@ class Policy(nn.Module):
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  ref_enc: str = "mlp", goal_frames: int = 10, xattn_dim: int = 128, xattn_heads: int = 4,
-                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0):  # fmt: skip
+                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0, joint_dim: int = 0, tele_dim: int = 0,
+                 kin_dim: int = 0):  # fmt: skip
         super().__init__()
         self.hist, self.obs_err = hist, obs_err
         base = obs_dim - obs_err
@@ -322,8 +323,16 @@ class Policy(nn.Module):
             self.ref_off = ref_skip[0]
             self.register_buffer("ref_q0", torch.tensor(ref_skip[1], dtype=torch.float32))
             self.register_buffer("ref_alpha", torch.tensor(ref_skip[2], dtype=torch.float32))
-        self.xattn = ref_enc == "xattn"
-        if self.xattn:
+        self.token_in = joint_dim > 0 and tele_dim > 0
+        self.xattn = ref_enc == "xattn" and not self.token_in
+        if self.token_in:
+            from .token import TOKEN_DIM, MotionTokenizer
+
+            self.tok = MotionTokenizer(joint_dim, tele_dim, enc_hidden)
+            self.enc = self.tok  # Muon groups the tokenizer with the decoder
+            z_dim = TOKEN_DIM
+            goal_dim = TOKEN_DIM
+        elif self.xattn:
             z_dim = xattn_dim
             self.enc = XAttnEncoder(base, goal_dim // goal_frames, goal_frames, hist, xattn_dim, xattn_heads)
         else:
@@ -339,6 +348,14 @@ class Policy(nn.Module):
             self.kp2q = FrozenMLP(goal_dim, list(kp_skip[1]), act_dim)
             self.register_buffer("kp_alpha", torch.tensor(kp_skip[0], dtype=torch.float32))
         self.aux = nn.Linear(z_dim, kp_aux) if kp_aux else None
+        # Token alone restores the future joint command (SONIC's g1_kin). The VLA predicts this code; the decoder
+        # never sees the encoders at that point.
+        self.kin = None
+        if self.token_in and kin_dim > 0:
+            self.kin = mlp(z_dim, list(enc_hidden), kin_dim)
+            with torch.no_grad():
+                self.kin[-1].weight.mul_(0.01)
+                self.kin[-1].bias.zero_()
 
     def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
@@ -353,10 +370,10 @@ class Policy(nn.Module):
         elif z is None:
             z = self.encode(goal)
         a = run_mlp(self.dec, torch.cat((z, o), -1))
-        if self.ref_off is not None:
+        if not self.token_in and self.ref_off is not None:
             q_ref = goal[..., self.ref_off : self.ref_off + a.shape[-1]]
             a = a + (q_ref - self.ref_q0) / self.ref_alpha
-        if self.kp2q is not None:
+        if not self.token_in and self.kp2q is not None:
             a = a + self.kp2q(goal) / self.kp_alpha
         return a
 
@@ -370,8 +387,25 @@ class Policy(nn.Module):
         return run_mlp(lambda x: self.enc(x, self.goal_norm(goal)), o_n)
 
     def encode(self, goal: torch.Tensor) -> torch.Tensor:
-        """Motion latent z from the goal features (reference only, independent of the robot state)."""
+        """Motion latent z from the goal features (reference only, independent of the robot state).
+
+        With a tokenizer, ``goal`` is already the 64-d code; this only applies the running norm the decoder sees.
+        """
+        if self.token_in:
+            return self.goal_norm(goal)
         return torch.tanh(run_mlp(self.enc, self.goal_norm(goal)))
+
+    def act_from_token(self, obs_hist: torch.Tensor, token: torch.Tensor) -> torch.Tensor:
+        """VLA interface. ``token`` is the 64-d code; the encoders do not run. Joint action out."""
+        if not self.token_in:
+            raise RuntimeError("act_from_token requires a token policy")
+        return self.forward(obs_hist, token)
+
+    def reconstruct(self, token: torch.Tensor) -> torch.Tensor:
+        """Future joint positions and velocities from the code alone, shape (B, K * 2 * J), q then qd per frame."""
+        if self.kin is None:
+            raise RuntimeError("this policy has no kinematic head")
+        return run_mlp(self.kin, token)
 
 
 # Switches of the development code that this release does not have, with their "off" value. Run arguments (args.json,
@@ -410,18 +444,28 @@ def check_pruned(a_: dict, nets_only: bool = False, what: str = "this run") -> N
 def policy_kwargs(a_: dict, robot) -> dict:
     """Policy keyword arguments of a run with the training arguments ``a_``."""
     check_pruned(a_, nets_only=True)
-    kw = {"ref_skip": policy_ref_skip(a_, robot)}
-    if a_.get("ref_enc", "mlp") != "mlp":
+    token = bool(a_.get("token"))
+    kw = {"ref_skip": None if token else policy_ref_skip(a_, robot)}
+    if not token and a_.get("ref_enc", "mlp") != "mlp":
         kw.update(ref_enc=a_["ref_enc"], goal_frames=a_["goal_frames"], xattn_dim=a_.get("xattn_dim", 128),
                   xattn_heads=a_.get("xattn_heads", 4))
     if a_.get("interface", "joint") != "joint" or a_.get("obs_err", "none") != "none":
         from .mdp import obs_err_dim
 
         kw["obs_err"] = obs_err_dim(a_.get("interface", "joint"), a_.get("obs_err", "none"))
-    if a_.get("kp_skip", False):
-        kw["kp_skip"] = (robot.action_scale_list(), tuple(int(x) for x in a_["kp_hidden"].split(",")))
-    if a_.get("kp_aux", 0.0) > 0:
-        kw["kp_aux"] = a_["goal_frames"] * len(robot.default_joint_pos_list())
+    if token:
+        keys = ("thigh", "knee", "ankle", "torso", "waist")
+        lower = sum(1 for n in robot.joint_names if any(k in n for k in keys))
+        K = int(a_["goal_frames"])
+        kw["joint_dim"] = K * (15 + 2 * robot.num_joints)
+        kw["tele_dim"] = K * (2 * lower + 33)
+        if float(a_.get("kin_aux") or 0) > 0:
+            kw["kin_dim"] = K * 2 * robot.num_joints
+    else:
+        if a_.get("kp_skip", False):
+            kw["kp_skip"] = (robot.action_scale_list(), tuple(int(x) for x in a_["kp_hidden"].split(",")))
+        if a_.get("kp_aux", 0.0) > 0:
+            kw["kp_aux"] = a_["goal_frames"] * len(robot.default_joint_pos_list())
     return kw
 
 

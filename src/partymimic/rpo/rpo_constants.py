@@ -66,6 +66,19 @@ TRACKED_BODIES = (
     "right_elbow_yaw_link",
 )
 
+# sparse5 sites in the body frame, after the MJCF mesh geom offset.
+# Same idea as SONIC vr_3point_body_offset (wrist link + head above torso), on RPO links.
+# wrist: center of the elbow_yaw STL end-cap farthest from the elbow joint (+X, ~14 cm).
+# head: center of the torso STL top face, 10 cm above it (centroid xy sits left of that face).
+WRIST_TIP_POS = {
+    "left_elbow_yaw_link": (0.137693, 0.0, 0.0),
+    "right_elbow_yaw_link": (0.137693, 0.0, 0.0),
+}
+HEAD_POS = {
+    "torso_link": (0.0, 0.0, 0.341676),
+}
+KEYPOINT_POS = {**WRIST_TIP_POS, **HEAD_POS}
+
 DEFAULT_JOINT_POS = {
     ".*_thigh_pitch_joint": -0.1,
     ".*_knee_joint": 0.3,
@@ -176,4 +189,5 @@ SPEC = RobotSpec(
     motion_glob="**/*.npz",
     load_motion=load_hdmi,
     mirror_sign=MIRROR_SIGN,
+    tracked_offsets=KEYPOINT_POS,
 )

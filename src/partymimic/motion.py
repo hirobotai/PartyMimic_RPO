@@ -40,13 +40,27 @@ SPARSE5_ERR = 4 * 3 + 4 * 3 + 3
 OBS_ERRS = ("none", "kp")
 
 
+def distal_arm_links(tracked: tuple[str, ...] | list[str]) -> tuple[str, str]:
+    """Left / right arm-end bodies used as 'wrists': wrist_* if present, else RPO elbow_yaw, else elbow."""
+    out: list[str] = []
+    for side in ("left", "right"):
+        for key in ("_wrist_", "_elbow_yaw_link", "_elbow_link"):
+            hits = [n for n in tracked if n.startswith(side) and key in n]
+            if hits:
+                out.append(hits[-1])
+                break
+        else:
+            raise KeyError(f"no distal arm link for {side} in {tuple(tracked)}")
+    return out[0], out[1]
+
+
 def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
-    """Tracked-body indices of pelvis, head, left / right wrist, left / right ankle. Neither robot has a head link: the
-    head is rigid on the torso (G1 torso_link, RP1 waist_yaw_link, whose mesh carries the head)."""
+    """Tracked-body indices of pelvis, head, left / right wrist (or arm end), left / right ankle. Neither robot has a
+    head link: the head is rigid on the torso (G1 torso_link, RP1 waist_yaw_link, whose mesh carries the head). RPO has
+    no wrist joint: the last arm body is elbow_yaw_link."""
     head = next(n for n in ("waist_yaw_link", "torso_link") if n in tracked)
-    wrist = [n for n in tracked if "_wrist_" in n]
-    names = [tracked[0], head, *(next(n for n in wrist if n.startswith(s)) for s in ("left", "right")),
-             "left_ankle_roll_link", "right_ankle_roll_link"]  # fmt: skip
+    lw, rw = distal_arm_links(tracked)
+    names = [tracked[0], head, lw, rw, "left_ankle_roll_link", "right_ankle_roll_link"]
     return [tracked.index(n) for n in names]
 
 
@@ -410,16 +424,26 @@ class MotionLib:
     obs_err = "none"  # --obs_err: error block of the joint interface (mdp.obs_err_dim)
     kp: list[int] | None = None  # sparse5 / --obs_err kp: tracked-body indices of the keypoints (sparse5_bodies)
 
-    def set_interface(self, interface: str, tracked: tuple[str, ...], obs_err: str = "none") -> None:
+    def set_interface(self, interface: str, tracked: tuple[str, ...], obs_err: str = "none",
+                      joint_names: tuple[str, ...] | None = None) -> None:
         assert interface in INTERFACES, interface
         assert obs_err in OBS_ERRS and (obs_err == "none" or interface == "joint"), (interface, obs_err)
         self.interface, self.obs_err = interface, obs_err
-        if interface == "sparse5" or obs_err == "kp":
-            self.kp = sparse5_bodies(tuple(tracked))
-            if self.lazy_fk:
-                self.kp_p, self.kp_R = _LazyBodies(self, 0, self.kp), _LazyBodies(self, 1, self.kp)
-            else:
-                self.kp_p, self.kp_R = self.body_p[:, self.kp].contiguous(), self.body_R[:, self.kp].contiguous()
+        names = tuple(tracked)
+        self.kp = sparse5_bodies(names)
+        # SONIC teleop order: left wrist, right wrist, head. RPO wrists are the arm-end links.
+        lw, rw = distal_arm_links(names)
+        head = next(n for n in ("waist_yaw_link", "torso_link") if n in names)
+        self.tele_idx = [names.index(n) for n in (lw, rw, head)]
+        lower_keys = ("thigh", "knee", "ankle", "torso", "waist")
+        lower = [i for i, n in enumerate(joint_names or ()) if any(k in n for k in lower_keys)]
+        self.lower_idx = torch.tensor(lower, device=self.q.device, dtype=torch.long)
+        if self.lazy_fk:
+            self.kp_p, self.kp_R = _LazyBodies(self, 0, self.kp), _LazyBodies(self, 1, self.kp)
+            self.tele_p, self.tele_R = _LazyBodies(self, 0, self.tele_idx), _LazyBodies(self, 1, self.tele_idx)
+        else:
+            self.kp_p, self.kp_R = self.body_p[:, self.kp].contiguous(), self.body_R[:, self.kp].contiguous()
+            self.tele_p, self.tele_R = self.body_p[:, self.tele_idx].contiguous(), self.body_R[:, self.tele_idx].contiguous()
 
     def goal_dim(self, K: int) -> int:
         if self.interface == "sparse5":
@@ -432,23 +456,52 @@ class MotionLib:
         fut = f.unsqueeze(-1) + torch.arange(1, K + 1, device=f.device)
         return torch.minimum(fut, end.unsqueeze(-1))
 
-    def goal(self, f: torch.Tensor, K: int) -> torch.Tensor:
-        """Goal features from the reference only: K future frames relative to the current reference frame."""
-        fut = self.future_frames(f, K)  # (B,K)
-        H = yaw_mat(self.root_R[f])  # (B,3,3)
+    def goal_joint_dim(self, K: int) -> int:
+        return K * (3 + 6 + 3 + 3 + 2 * self.q.shape[-1])
+
+    def goal_tele_dim(self, K: int) -> int:
+        """Per frame: lower-body q, qd, 3 point pose (pos + 6D), root orientation 6D."""
+        return K * (2 * len(self.lower_idx) + 3 * 9 + 6)
+
+    def goal_joint(self, f: torch.Tensor, K: int) -> torch.Tensor:
+        """Full-body reference: root motion and every joint, K future frames. SONIC's g1 encoder input, on RPO."""
+        fut = self.future_frames(f, K)
+        H = yaw_mat(self.root_R[f])
         Ht = H.transpose(-1, -2).unsqueeze(1)
-        if self.interface == "sparse5":
-            Hk = Ht.unsqueeze(2)
-            p = mv3(Hk, self.kp_p[fut] - self.root_p[f][:, None, None])  # (B,K,6,3)
-            r = mat_to_6d(mm3(Hk, self.kp_R[fut]))  # (B,K,6,6)
-            feats = torch.cat((p[:, :, 0], r[:, :, 0], r[:, :, 1], torch.cat((p[:, :, 2:], r[:, :, 2:]), -1).flatten(-2)), -1)
-            return feats.reshape(f.shape[0], -1)
         dp = mv3(Ht, self.root_p[fut] - self.root_p[f].unsqueeze(1))
         rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
         feats = torch.cat(
             (dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1
-        )  # (B,K,15+2J)
+        )
         return feats.reshape(f.shape[0], -1)
+
+    def goal_teleop(self, f: torch.Tensor, K: int) -> torch.Tensor:
+        """3 points (left wrist, right wrist, head) plus lower-body joints. SONIC's teleop input, on RPO links."""
+        fut = self.future_frames(f, K)
+        H = yaw_mat(self.root_R[f])
+        Ht = H.transpose(-1, -2).unsqueeze(1)
+        Hk = Ht.unsqueeze(2)
+        p = mv3(Hk, self.tele_p[fut] - self.root_p[f][:, None, None])
+        r = mat_to_6d(mm3(Hk, self.tele_R[fut]))
+        pts = torch.cat((p, r), -1).flatten(-2)
+        root = mat_to_6d(mm3(Ht, self.root_R[fut]))
+        idx = self.lower_idx
+        q = self.q[fut][..., idx]
+        qd = self.qd[fut][..., idx] * 0.1
+        return torch.cat((q, qd, pts, root), -1).reshape(f.shape[0], -1)
+
+    def goal(self, f: torch.Tensor, K: int) -> torch.Tensor:
+        """Goal features from the reference only: K future frames relative to the current reference frame."""
+        if self.interface == "sparse5":
+            fut = self.future_frames(f, K)
+            H = yaw_mat(self.root_R[f])
+            Ht = H.transpose(-1, -2).unsqueeze(1)
+            Hk = Ht.unsqueeze(2)
+            p = mv3(Hk, self.kp_p[fut] - self.root_p[f][:, None, None])
+            r = mat_to_6d(mm3(Hk, self.kp_R[fut]))
+            feats = torch.cat((p[:, :, 0], r[:, :, 0], r[:, :, 1], torch.cat((p[:, :, 2:], r[:, :, 2:]), -1).flatten(-2)), -1)
+            return feats.reshape(f.shape[0], -1)
+        return self.goal_joint(f, K)
 
     def ref_state(self, f: torch.Tensor):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]

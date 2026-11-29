@@ -37,6 +37,17 @@ from partymimic.rotations import mat_to_quat
 OUTPUTS = ["actions", "joint_pos", "joint_vel", "body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w", "next_anchor_quat_w"]
 
 
+class TokenActor(nn.Module):
+    """VLA deployment: obs history and a 64-d motion code in, joint action out. The encoders are not in this graph."""
+
+    def __init__(self, pi: Policy):
+        super().__init__()
+        self.pi = pi
+
+    def forward(self, obs_history: torch.Tensor, motion_token: torch.Tensor):
+        return self.pi.act_from_token(obs_history, motion_token)
+
+
 class PolicyWithMotion(nn.Module):
     def __init__(self, pi: Policy, motion: MotionLib, K: int):
         super().__init__()
@@ -71,7 +82,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--robot", type=str, default="g1")
     ap.add_argument("--ckpt", type=str, required=True)
-    ap.add_argument("--motion", type=str, required=True, help="one motion file in the robot's format")
+    ap.add_argument("--motion", type=str, default=None,
+                    help="one motion file baked into a raw-goal policy. A token policy takes motion_token instead")
     ap.add_argument("--out", type=str, required=True)
     a = ap.parse_args()
 
@@ -80,6 +92,11 @@ def main():
     ck = torch.load(a.ckpt, map_location=dev)
     if ck["args"].get("interface", "joint") != "joint":
         raise SystemExit("--interface sparse5: use tools/export_deploy_onnx.py (its observation needs the keypoint errors)")
+    if ck["args"].get("token"):
+        export_token(ck, robot, a.out, a.ckpt)
+        return
+    if not a.motion:
+        raise SystemExit("--motion is required for a raw-goal policy")
     K, Hh = ck["args"]["goal_frames"], ck["args"]["hist"]
     motion = MotionLib([a.motion], Kinematics(robot, dev), dev, robot.load_motion)
     networks.AMP_DTYPE = None  # fp32 graph (training ran the MLPs under bf16 autocast)
@@ -136,6 +153,60 @@ def main():
             out = sess.run(None, {"obs_history": o.numpy(), "time_step": t.numpy()})
             err = max(err, max((torch.from_numpy(x) - r).abs().max().item() for x, r in zip(out, ref)))
     print(f"ONNX vs torch (fp32), 64 random frames: max abs diff {err:.2e}")
+
+
+def export_token(ck: dict, robot, out: str, ckpt: str) -> None:
+    """obs_history + motion_token (64) -> actions. The code is the VLA output; this graph is only the decoder."""
+    a_ = ck["args"]
+    K, Hh = a_["goal_frames"], a_["hist"]
+    J = robot.num_joints
+    networks.AMP_DTYPE = None
+    widths = lambda key: tuple(int(x) for x in a_.get(key, "2048,1024,512,256").split(","))  # noqa: E731
+    pi = Policy(obs_dim(J), K * (15 + 2 * J), J, hist=Hh, enc_hidden=widths("enc_hidden"),
+                dec_hidden=widths("dec_hidden"), **policy_kwargs(a_, robot))
+    pi.load_state_dict(ck["pi"])
+    pi.eval()
+    model = TokenActor(pi).eval()
+    obs = torch.zeros(1, Hh, obs_dim(J))
+    token = torch.zeros(1, 64)
+    torch.onnx.export(model, (obs, token), out, input_names=["obs_history", "motion_token"], output_names=["actions"],
+                      opset_version=18, dynamo=False)
+    kp, kd = pd_gains(robot)
+    fmt = lambda xs: ",".join(f"{float(x):.6g}" for x in xs)  # noqa: E731
+    meta = {
+        "run_path": os.path.abspath(ckpt),
+        "joint_names": ",".join(robot.joint_names),
+        "joint_stiffness": fmt(kp),
+        "joint_damping": fmt(kd),
+        "default_joint_pos": fmt(robot.default_joint_pos_list()),
+        "action_scale": fmt(robot.action_scale_list()),
+        "command_names": "motion_token",
+        "motion_token_dim": "64",
+        "observation_names": "joint_pos,joint_vel,base_ang_vel,projected_gravity,actions,motion_anchor_ori_b",
+        "observation_history": str(Hh),
+        "goal_frames": str(K),
+        "control_dt": str(CONTROL_DT),
+    }
+    m = onnx.load(out)
+    for k, v in meta.items():
+        m.metadata_props.add(key=k, value=v)
+    onnx.save(m, out)
+    print(f"wrote {out}: token actor, obs_history (1, {Hh}, {obs.shape[-1]}), motion_token (1, 64) -> actions (1, {J})")
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        print("onnxruntime not installed: skipped the ONNX vs torch check")
+        return
+    sess = ort.InferenceSession(out, providers=["CPUExecutionProvider"])
+    err = 0.0
+    with torch.no_grad():
+        for _ in range(8):
+            o = pi.obs_norm.mean + pi.obs_norm.std() * torch.randn(1, Hh, obs.shape[-1])
+            z = torch.empty(1, 64).uniform_(-1, 1)
+            ref = model(o, z)
+            got = sess.run(None, {"obs_history": o.numpy(), "motion_token": z.numpy()})[0]
+            err = max(err, (torch.from_numpy(got) - ref).abs().max().item())
+    print(f"ONNX vs torch (fp32), 8 random tokens: max abs diff {err:.2e}")
 
 
 if __name__ == "__main__":

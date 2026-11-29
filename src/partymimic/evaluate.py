@@ -49,6 +49,7 @@ from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
 from partymimic.networks import Policy, policy_kwargs
+from partymimic.token import policy_reference
 from partymimic.robot import RobotSpec, get_robot
 import partymimic.terrain as terrain
 
@@ -87,7 +88,8 @@ kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 _args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
 _run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
-motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
+motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none",
+                     robot.joint_names)
 terrain.enabled = bool(_run_args.get("terrain"))
 if terrain.enabled:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
@@ -121,7 +123,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         S = env.state()
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        a = pi(hist, motion.goal(env.f, K))
+        a = pi(hist, policy_reference(pi, motion, env.f, K, ids))
         alive = ~env.done_eval.clone()
         if record:
             from partymimic.rotations import mat_to_quat

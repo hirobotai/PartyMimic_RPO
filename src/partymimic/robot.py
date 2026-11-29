@@ -51,6 +51,8 @@ class RobotSpec:
     """MuJoCo-Warp constraint / contact capacity per world."""
     mirror_sign: tuple[float, ...] | None = None
     """Sign of each joint under the left-right mirror (joint_names order); None: flip roll and yaw joints (G1 axes)."""
+    tracked_offsets: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    """Optional body-frame offsets of tracked points (RPO: wrist = elbow_yaw STL end-cap center)."""
 
     @property
     def num_joints(self) -> int:

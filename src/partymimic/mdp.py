@@ -12,7 +12,7 @@ import torch
 
 from . import terrain
 from .kinematics import Kinematics
-from .motion import CONTROL_DT, SPARSE5_ERR, MotionLib
+from .motion import CONTROL_DT, SPARSE5_ERR, MotionLib, distal_arm_links
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_log, yaw_mat
 from .sensing import SensingCfg, obs_noise
 
@@ -111,7 +111,9 @@ class MDP:
             self.critic_extra += terrain.SCAN_DIM - terrain.XI_DIM
         self.obs_noise = obs_noise(sensing, J, self.interface, self.obs_err).to(dev)
         self.obs_scale = obs_scale(J, self.interface, self.obs_err).to(dev)
-        self.wrists = [j for j, i in enumerate(kin.tracked_idx) if "_wrist_" in kin.body_names[i]]
+        tracked_names = tuple(kin.body_names[i] for i in kin.tracked_idx)
+        ends = set(distal_arm_links(tracked_names))
+        self.wrists = [j for j, i in enumerate(kin.tracked_idx) if kin.body_names[i] in ends]
         assert cfg.w_wrist == 0 or len(self.wrists) == 2, self.wrists
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self.feet: list[int] = []

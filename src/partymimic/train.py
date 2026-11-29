@@ -40,6 +40,14 @@ parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps befo
 parser.add_argument("--horizon", type=int, default=32)
 parser.add_argument("--goal_frames", type=int, default=10)
 parser.add_argument("--hist", type=int, default=10)
+parser.add_argument("--kin_aux", type=float, default=None,
+                    help="token: weight of restoring future joint positions and velocities from the 64-d code alone "
+                         "(the code a VLA predicts). 0 = off")
+parser.add_argument("--token", action=ON, default=True,
+                    help="two motion encoders share one FSQ code (2 x 32): full-body joints, and 3 points "
+                         "(left wrist, right wrist, head) plus the lower body. The decoder and the critic see the "
+                         "64-d code. Even envs use the joint encoder, odd envs the teleop encoder. --no-token keeps "
+                         "the single raw-goal encoder")
 parser.add_argument("--interface", type=str, default="joint", choices=("joint", "sparse5"),
                     help="reference interface of the policy (motion.INTERFACES): joint = root motion + joint positions / "
                          "velocities per goal frame; sparse5 = pelvis / head / wrist / ankle poses per goal frame and an "
@@ -197,6 +205,14 @@ if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
     args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
+if args.token:
+    # those heads index the raw goal vector; the decoder now reads the 64-d code
+    args.kp_skip, args.kp_aux, args.pi_ref_skip = False, 0.0, False
+    if args.kin_aux is None:
+        args.kin_aux = 1.0
+    assert args.ref_enc == "mlp", "--token replaces --ref_enc"
+else:
+    args.kin_aux = 0.0 if args.kin_aux is None else args.kin_aux
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
 assert not (args.resume and args.init), "--resume or --init"
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
@@ -246,7 +262,7 @@ if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.mot
 
     print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
+motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err, robot.joint_names)
 if args.terrain:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
@@ -260,7 +276,16 @@ pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 # every update and the collection step run as CUDA graphs: the sensing chain must be stateless
 assert not pipe.stateful, f"{args.robot}: stateful sensing (filters, delays) is not supported"
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
-GOAL_DIM = motion.goal_dim(K)
+if args.token:
+    from partymimic.token import TOKEN_DIM
+
+    assert len(motion.lower_idx) > 0 and len(motion.tele_idx) == 3, (len(motion.lower_idx), motion.tele_idx)
+    GOAL_DIM = TOKEN_DIM
+    print(f"token: joint {motion.goal_joint_dim(K)} + teleop {motion.goal_tele_dim(K)} "
+          f"({len(motion.lower_idx)} lower joints, 3 points) -> FSQ 2x32; "
+          f"kin head {K * 2 * J} (future q, qd), weight {args.kin_aux}", flush=True)
+else:
+    GOAL_DIM = motion.goal_dim(K)
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
 
 widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
@@ -322,7 +347,8 @@ if args.wm_opt == "muon":
 else:
     opt_wm = torch.optim.Adam(wm.parameters(), **adam_kw(dev))
 if args.pi_opt == "muon":
-    opt_pi = MuonAdam(pi_l, [pi_l.enc, pi_l.dec], lr=args.lr, betas=(args.pi_beta1, 0.95), fused=True, capturable=True,
+    pi_mlps = [pi_l.enc, pi_l.dec] + ([pi_l.kin] if pi_l.kin is not None else [])
+    opt_pi = MuonAdam(pi_l, pi_mlps, lr=args.lr, betas=(args.pi_beta1, 0.95), fused=True, capturable=True,
                       io=args.pi_muon_io, weight_decay=args.muon_wd)
 else:
     opt_pi = torch.optim.Adam(pi_l.parameters(), betas=(args.pi_beta1, 0.95), **adam_kw(ldev))
@@ -337,6 +363,7 @@ GC_DIAG = torch.zeros(3, device=ldev)  # --v_gcons: relative squared error of gr
 GC_DEN_REF = torch.zeros((), device=ldev)  # --gc_den_floor: average of the mean squared target before --gc_den_ref_it
 GC_REF_ON = torch.ones((), device=ldev)  # 1 while that average is taken
 KP_DIAG = torch.zeros(1, device=ldev)  # --kp_aux: RMS error (rad) of the latent's joint-position prediction
+KIN_DIAG = torch.zeros(2, device=ldev)  # --kin_aux: RMS of restored joint position (rad) and velocity (rad/s)
 # long-training guards (inside the graphs): running means of the world-model / critic losses (--wm_guard / --v_guard),
 # skipped steps since the last log line, and the share of the critic's unclipped outputs beyond --v_clip (EMA)
 WM_EMA, WM_SKIP = torch.zeros((), device=dev), torch.zeros((), device=dev)
@@ -441,14 +468,21 @@ def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z):
     return S1, a, o_hist, f1
 
 
-def _imag_goals(f):
+def _imag_goals(f, env):
     """Goals of the reference frames f .. f + H (they do not depend on the imagined states) and the policy's motion
-    latents of the first H, each as one batched pass (None with --ref_enc xattn, whose latent depends on the state)."""
+    latents of the first H, each as one batched pass (None with --ref_enc xattn, whose latent depends on the state).
+
+    With --token both encoders run on every row; even env ids keep the joint code and odd ids the teleop code."""
     fs = (f.unsqueeze(0) + torch.arange(HZ + 1, device=f.device).unsqueeze(1)).flatten()
-    G = motion.goal(fs, K).view(HZ + 1, f.shape[0], -1)
+    B = f.shape[0]
+    if getattr(pi, "token_in", False):
+        mode = (env % 2).to(dtype=torch.float32).unsqueeze(0).expand(HZ + 1, B).reshape(-1)
+        G = pi.tok(motion.goal_joint(fs, K), motion.goal_teleop(fs, K), mode).view(HZ + 1, B, -1)
+    else:
+        G = motion.goal(fs, K).view(HZ + 1, B, -1)
     if args.ref_enc != "mlp":
         return G, [None] * HZ
-    return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, f.shape[0], -1)
+    return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, B, -1)
 
 
 def _reward_term(S, f, a, a_prev):
@@ -494,7 +528,11 @@ def real_returns(s, xi_n):
     c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
     disc = args.gamma ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
     f_end = w["f"][-1] + 1
-    X_end = critic_input_c(unflatten_state(w["s1"][-1]), f_end, xi_n, motion.goal(f_end, K))
+    if getattr(pi, "token_in", False):
+        g_end = pi.tok(motion.goal_joint(f_end, K), motion.goal_teleop(f_end, K), (s["env"] % 2).to(dtype=torch.float32))
+    else:
+        g_end = motion.goal(f_end, K)
+    X_end = critic_input_c(unflatten_state(w["s1"][-1]), f_end, xi_n, g_end)
     G = (disc * c_t * r.view(HZ, B)).sum(0) + args.gamma**HZ * alive[-1] * V(X_end)
     return G, ok.float(), w["a"][0]
 
@@ -749,7 +787,7 @@ def policy_step():
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
-    G_all, Z_all = _imag_goals(f)
+    G_all, Z_all = _imag_goals(f, s["env"])
     g0, g = G_all[0], G_all[HZ]
     S0 = S
     Ss, As, Aps, Fs = [], [], [], []
@@ -783,6 +821,15 @@ def policy_step():
         l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
         loss = loss + args.kp_aux * l_kp
         KP_DIAG[0].copy_(l_kp.detach().sqrt())
+    if args.kin_aux > 0:
+        fut = motion.future_frames(s["f"], K)
+        nJ = robot.num_joints  # J above is the actor return, not the joint count
+        pred = pi.reconstruct(G_all[0]).view(-1, K, 2 * nJ)
+        pos = (pred[..., :nJ] - motion.q[fut]).square().mean()
+        vel = (pred[..., nJ:] - motion.qd[fut]).square().mean()
+        loss = loss + args.kin_aux * (pos + vel)
+        KIN_DIAG[0].copy_(pos.detach().sqrt())
+        KIN_DIAG[1].copy_(vel.detach().sqrt())
     if GC_ON:
         for St in Ss[:-1]:
             for x in St:
@@ -802,7 +849,7 @@ def policy_step():
             pi_avg.update_parameters(pi)
     set_requires_grad(wm, True)
     set_requires_grad(critic, True)
-    CS.update(S0=S0, Ss=[tuple(x.detach() for x in St) for St in Ss], f0=s["f"], Fs=Fs, G_all=G_all, xi_n=xi_n,
+    CS.update(S0=S0, Ss=[tuple(x.detach() for x in St) for St in Ss], f0=s["f"], Fs=Fs, G_all=G_all.detach(), xi_n=xi_n,
               rews=rews, dones=dones, gc=(gc_T, gc_m) if GC_ON else None)  # fmt: skip
     return loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
 
@@ -873,6 +920,8 @@ sim_cfg = make_sim(robot)
 # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
+motion.goal_joint = torch.compile(motion.goal_joint)
+motion.goal_teleop = torch.compile(motion.goal_teleop)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   div_k=args.div_k, div_tau=args.div_tau)
 env.set_act_lag(*ACT_LAG)
@@ -925,7 +974,14 @@ def _collect_core():
     fresh = env.ep_step == 0
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
-    g = motion.goal(env.f, K)
+    if getattr(pi, "token_in", False):
+        mode = (torch.arange(env.f.shape[0], device=env.f.device) % 2).to(dtype=torch.float32)
+        gj, gt = motion.goal_joint(env.f, K), motion.goal_teleop(env.f, K)
+        pi.tok.joint_norm.update(gj)
+        pi.tok.tele_norm.update(gt)
+        g = pi.tok(gj, gt, mode)
+    else:
+        g = motion.goal(env.f, K)
     pi.obs_norm.update(o)
     pi.goal_norm.update(g)
     a = pi(oh_new, g)
@@ -1113,9 +1169,10 @@ def learner_namespace():
     kin_l = Kinematics(robot, ldev)
     motion_l = _to_device(motion, ldev)
     motion_l.kin = kin_l
-    motion_l.__dict__.pop("goal", None)  # the compiled method of the actor's copy
     motion_l.device = ldev
-    motion_l.goal = torch.compile(motion_l.goal)
+    for name in ("goal", "goal_joint", "goal_teleop"):  # compiled methods of the actor's copy
+        motion_l.__dict__.pop(name, None)
+        setattr(motion_l, name, torch.compile(getattr(motion_l, name)))
     mdp_l = _to_device(mdp, ldev)
     for k in ("reward", "termination", "obs"):
         mdp_l.__dict__.pop(k, None)
@@ -1361,6 +1418,7 @@ for it in range(start_it, args.iterations):
               + (" | G>V {:.2f} sil {:.4f}".format(*SIL_DIAG.tolist()) if args.sil > 0 else "")
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
               + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")
+              + (" | kin q {:.4f} qd {:.4f}".format(*KIN_DIAG.tolist()) if args.kin_aux > 0 else "")
               + (" | alloc ent {ent:.2f} top {top1:.2f} on {n_learn} cooled {n_stuck}".format(**AL_DIAG) if AL_DIAG is not None else "")
               + (f" | v_sat {float(V_SAT):.3f}" if args.v_clip > 0 else "")
               + (f" | skipped wm {int(WM_SKIP)} v {int(V_SKIP)}" if args.wm_guard > 0 or args.v_guard > 0 else ""), flush=True)  # fmt: skip

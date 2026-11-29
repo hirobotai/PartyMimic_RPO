@@ -31,6 +31,7 @@ from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib, load_npz
 from partymimic.networks import Policy, policy_kwargs
+from partymimic.token import policy_reference
 from partymimic.robot import get_robot
 import partymimic.terrain as terrain
 
@@ -51,7 +52,7 @@ pi = None
 ret_sum, n_clips, failed = 0.0, 0, {}
 for g0 in range(0, len(files), args.group):
     motion = MotionLib(files[g0 : g0 + args.group], kin, dev, load_npz)
-    motion.set_interface(a_.get("interface", "joint"), robot.tracked_bodies, a_.get("obs_err") or "none")
+    motion.set_interface(a_.get("interface", "joint"), robot.tracked_bodies, a_.get("obs_err") or "none", robot.joint_names)
     if terrain.enabled:
         motion.set_terrain(args.motion_dir)
     mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
@@ -79,7 +80,7 @@ for g0 in range(0, len(files), args.group):
             while not bool(env.done_eval.all()):
                 o = env.observe()
                 hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-                a = pi(hist, motion.goal(env.f, K))
+                a = pi(hist, policy_reference(pi, motion, env.f, K, torch.arange(W, device=dev)))
                 alive = ~env.done_eval.clone()
                 out = env.step(a)
                 ret += torch.where(alive, out["r"], 0.0)

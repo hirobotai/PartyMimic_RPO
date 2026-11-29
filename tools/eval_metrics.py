@@ -34,6 +34,7 @@ from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
 from partymimic.networks import Policy, policy_kwargs
+from partymimic.token import policy_reference
 from partymimic.robot import get_robot
 
 CONTACT_Z = 0.045  # ankle-roll link origin height below which a foot counts as in contact (flat foot: ~0.035 m)
@@ -46,7 +47,7 @@ kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(robot.motion_dir, robot, kin, dev)
 _args_json = os.path.join(os.path.dirname(args.ckpts[0]), "args.json")  # one interface for all checkpoints (load_policy)
 motion.set_interface(json.load(open(_args_json)).get("interface", "joint") if os.path.exists(_args_json) else "joint",
-                     robot.tracked_bodies)
+                     robot.tracked_bodies, joint_names=robot.joint_names)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
 FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
@@ -79,10 +80,10 @@ def run(cks):
     while not bool(env.done_eval.all()):
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        g = motion.goal(env.f, K)
+        ids = torch.arange(N, device=dev)
         for m, pi in enumerate(pis):
             sl = slice(m * C, (m + 1) * C)
-            a[sl] = pi(hist[sl], g[sl])
+            a[sl] = pi(hist[sl], policy_reference(pi, motion, env.f[sl], K, ids[sl]))
         alive = (~env.done_eval).float()
         f1 = env.f + 1
         out = env.step(a)
