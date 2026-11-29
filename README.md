@@ -1,5 +1,19 @@
 # PartyMimic_RPO
 
+**关节跟踪 · HDMI tiny 16 clip · 800 iteration · 约 30 分钟 · 4096 env · `--pipeline`**
+
+银色是策略，蓝色是参考。16 段各 4 秒拼成 64 秒；评估 15/16 跑完，归一化回报 0.80。
+
+<p align="center">
+  <a href="docs/static/videos/rpo_tiny_bal.mp4">
+    <img src="docs/static/rpo_tiny_bal.png" width="720" alt="RPO tiny 800 iterations, 4096 envs">
+  </a>
+</p>
+
+<video src="docs/static/videos/rpo_tiny_bal.mp4" controls width="720" poster="docs/static/rpo_tiny_bal.png">
+  <a href="docs/static/videos/rpo_tiny_bal.mp4">rpo_tiny_bal.mp4</a>
+</video>
+
 [hirobotai/PartyMimic_RPO](https://github.com/hirobotai/PartyMimic_RPO)：在 [PartyMimic](https://github.com/Roboparty/PartyMimic) 上接 **RoboParty RPO（23 DoF）**，训练数据是 **any4hdmi qpos（50 Hz）**，不是作者的 G1/RP1 npz。
 
 **流程说明（下载 → 重定向 → HDMI → 训练 → MuJoCo/ONNX）：** [`docs/rpo_pipeline.md`](docs/rpo_pipeline.md)  
