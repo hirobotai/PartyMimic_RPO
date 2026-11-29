@@ -125,6 +125,21 @@ HDMI=/path/to/hdmi/soma_tiny bash scripts/eval_rpo.sh logs/rpo_tiny
 内部顺序：`partymimic.evaluate`（写 `traj.npz`、`eval.json`）→ `tools/export_onnx.py` → `tools/play_onnx.py` → 有 ffmpeg 时 `tools/render.py`。  
 渲染已去掉 RPO MJCF 自带地面和第二层 floor 的 z-fight，并关掉 haze。
 
+人体 26 点推理不要走 `play_onnx.py`（那是关节接口）。ckpt 里要有 `tok.human`，ONNX 只含 decoder：
+
+```bash
+PYTHONPATH=src python tools/export_onnx.py --robot rpo \
+  --ckpt logs/rpo/ckpt_002000.pt --out logs/rpo/rpo_human.onnx
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python tools/play_token_pico.py \
+  --onnx logs/rpo/rpo_human.onnx --ckpt logs/rpo/ckpt_002000.pt \
+  --motion /path/to/hdmi/soma_uniform/some_clip.npz --out logs/pico_sim
+MUJOCO_GL=egl PYTHONPATH=src python tools/render.py \
+  logs/pico_sim/pico_traj.npz logs/pico_sim/pico.mp4 \
+  --robot rpo --ghost human --drive policy
+```
+
+`--ghost human` 画 SMPL 人；`--drive policy` 用策略关节，不是把 HDMI qpos 播给机器人。示例视频：[`docs/static/videos/rpo_pico.mp4`](static/videos/rpo_pico.mp4)。
+
 ## Git
 
 本仓库与上游 [Roboparty/PartyMimic](https://github.com/Roboparty/PartyMimic) 没有共同 commit。`origin` 指向本仓库，`upstream` 指向作者仓库（只拉不推）。
