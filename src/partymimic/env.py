@@ -17,7 +17,7 @@ from mjlab.scene import Scene, SceneCfg
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 
-from . import terrain
+from . import probe, terrain
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
@@ -472,22 +472,24 @@ class TrackingSim:
             lag = torch.where(ep_step == 0, 0, lag).unsqueeze(-1)
         else:
             self.robot.set_joint_position_target(target)
-        for k in range(DECIMATION):
-            if lagged:
-                self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target))
-            self.scene.write_data_to_sim()
-            self.sim.step()
-            self.scene.update(PHYSICS_DT)
-            if self.pipe.stateful:
-                gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
-                self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
-                                                          PHYSICS_DT, noise=self.randomize)  # fmt: skip
+        with probe.span("physics", self.device):
+            for k in range(DECIMATION):
+                if lagged:
+                    self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target))
+                self.scene.write_data_to_sim()
+                self.sim.step()
+                self.scene.update(PHYSICS_DT)
+                if self.pipe.stateful:
+                    gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
+                    self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
+                                                              PHYSICS_DT, noise=self.randomize)  # fmt: skip
         if lagged:
             self.prev_target.copy_(target)
         S1 = self.state()
         f1 = f + 1
-        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
-        term = self.mdp.termination(S1, f1)
+        with probe.span("mdp", self.device):
+            r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
+            term = self.mdp.termination(S1, f1)
         s, s1 = flatten_state(S), flatten_state(S1)
         # a simulator blow-up (possible under extreme randomization) ends the episode and stays out of the statistics
         bad = ~(torch.isfinite(s1).all(-1) & torch.isfinite(r)) | (s1.abs() > 1e3).any(-1) | (r.abs() > 1e2)

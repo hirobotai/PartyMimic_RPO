@@ -10,9 +10,28 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 
+from partymimic import probe
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _host_mem_gb(available: bool = False) -> float:
+    """Physical RAM, or MemAvailable, in GiB. Used before `import torch`."""
+    if available:
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / (1024 * 1024)
+        except OSError:
+            pass
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1 << 30)
+    except (ValueError, OSError):
+        return 0.0
 ON = argparse.BooleanOptionalAction
 
 parser = argparse.ArgumentParser()
@@ -44,9 +63,9 @@ parser.add_argument("--kin_aux", type=float, default=None,
                     help="token: weight of restoring future joint positions and velocities from the 64-d code alone "
                          "(the code a VLA predicts). 0 = off")
 parser.add_argument("--token", action=ON, default=True,
-                    help="two motion encoders share one FSQ code (2 x 32): full-body joints, and 3 points "
-                         "(left wrist, right wrist, head) plus the lower body. The decoder and the critic see the "
-                         "64-d code. Even envs use the joint encoder, odd envs the teleop encoder. --no-token keeps "
+                    help="SONIC encoders share one FSQ code (2 x 32): joints, teleop (12 leg joints and 3 points), "
+                         "and the 26-point human encoder when the soma pack is loaded. The decoder and the critic "
+                         "see the 64-d code. Env id modulo the number of encoders selects one. --no-token keeps "
                          "the single raw-goal encoder")
 parser.add_argument("--interface", type=str, default="joint", choices=("joint", "sparse5"),
                     help="reference interface of the policy (motion.INTERFACES): joint = root motion + joint positions / "
@@ -79,6 +98,9 @@ parser.add_argument("--act_lag", type=str, default="1,4",
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 parser.add_argument("--eager", action="store_true",
                     help="skip torch.compile and CUDA graphs (smoke / stress only; much slower per step)")
+parser.add_argument("--precompile", action="store_true",
+                    help="run until CUDA graphs are captured (fills the on-disk inductor/triton cache), then exit; "
+                         "the next training process with the same shapes reuses that cache instead of compiling 15 min")
 # ---- reward and resets ----
 parser.add_argument("--std_scale", type=float, default=0.35,
                     help="training reward only: scale of the body / root position and orientation kernel widths "
@@ -216,6 +238,37 @@ else:
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
 assert not (args.resume and args.init), "--resume or --init"
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
+if args.precompile and args.eager:
+    raise SystemExit("--precompile needs torch.compile (drop --eager)")
+if args.precompile:
+    args.iterations = max(args.iterations, 16)
+    args.log_every = 1
+
+
+def _prepare_compile_env():
+    """Pin inductor/triton caches on disk and cap worker threads before `import torch`.
+
+    Stock PyTorch puts the cache in /tmp/torchinductor_$USER (often wiped on reboot) and sets
+    compile_threads to nproc. Two huge FX graphs (policy + wm) in parallel at 32 workers OOMs a
+    16 GB host; with ~32 GB, 8 workers is enough. `PM_COMPILE_THREADS` overrides."""
+    cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".cache", "partymimic", "torchinductor")
+    os.makedirs(cache, exist_ok=True)
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = cache
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(cache, "triton"))
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    ram = _host_mem_gb()
+    nproc = os.cpu_count() or 8
+    auto = 4 if ram < 20 else 8 if ram < 48 else 12
+    auto = max(2, min(auto, nproc // 4, 16))
+    threads = os.environ.get("TORCHINDUCTOR_COMPILE_THREADS") or os.environ.get("PM_COMPILE_THREADS") or str(auto)
+    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = str(int(threads))
+    return cache, int(threads), ram
+
+
+COMPILE_CACHE_DIR, COMPILE_THREADS, HOST_RAM_GB = _prepare_compile_env()
 
 import torch
 import torch.nn as nn
@@ -246,6 +299,15 @@ networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 if args.eager:
     torch.compile = lambda fn, *a, **k: fn  # identity: skip inductor
     print("eager: torch.compile and CUDA graphs off", flush=True)
+else:
+    import torch._inductor.config as _inductor_config
+    _inductor_config.compile_threads = COMPILE_THREADS
+    _inductor_config.fx_graph_cache = True
+    _inductor_config.max_autotune = False
+    _compile = torch.compile
+    torch.compile = lambda fn, *a, **k: _compile(fn, *a, **{**k, "dynamic": k.get("dynamic", False)})
+    print(f"compile cache: {COMPILE_CACHE_DIR}  threads {COMPILE_THREADS}  host RAM {HOST_RAM_GB:.0f} GB  "
+          f"(set TORCHINDUCTOR_CACHE_DIR / PM_COMPILE_THREADS to override)", flush=True)
 dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 os.makedirs(args.log_dir, exist_ok=True)
@@ -279,11 +341,18 @@ K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 if args.token:
     from partymimic.token import TOKEN_DIM
 
-    assert len(motion.lower_idx) > 0 and len(motion.tele_idx) == 3, (len(motion.lower_idx), motion.tele_idx)
+    assert len(motion.leg_idx) == 12 and len(motion.tele_idx) == 3, (len(motion.leg_idx), motion.tele_idx)
+    args.human_token = bool(motion.has_human)
+    json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
     GOAL_DIM = TOKEN_DIM
-    print(f"token: joint {motion.goal_joint_dim(K)} + teleop {motion.goal_tele_dim(K)} "
-          f"({len(motion.lower_idx)} lower joints, 3 points) -> FSQ 2x32; "
-          f"kin head {K * 2 * J} (future q, qd), weight {args.kin_aux}", flush=True)
+    human = (
+        f" + human {motion.goal_human_dim(K)} (26 points, root 6D, {len(motion.human_q_idx)} arm joints, 0.02 s)"
+        if motion.has_human
+        else ""
+    )
+    print(f"token: joint {motion.goal_joint_dim(K)} (q, qd, root 6D, 0.1 s) + teleop {motion.goal_tele_dim(K)} "
+          f"(12 legs, 3 points now){human} -> FSQ 2x32; "
+          f"kin head {motion.goal_joint_dim(K)} (same joint vector), weight {args.kin_aux}", flush=True)
 else:
     GOAL_DIM = motion.goal_dim(K)
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
@@ -297,6 +366,7 @@ wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or ACT_LAG
                 structured=args.wm_structured, dt=CONTROL_DT).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             **policy_kwargs(vars(args), robot)).to(dev)
+N_ENC = 3 if getattr(motion, "has_human", False) else 2
 Q0 = torch.tensor(robot.default_joint_pos_list(), device=dev)
 
 
@@ -472,17 +542,22 @@ def _imag_goals(f, env):
     """Goals of the reference frames f .. f + H (they do not depend on the imagined states) and the policy's motion
     latents of the first H, each as one batched pass (None with --ref_enc xattn, whose latent depends on the state).
 
-    With --token both encoders run on every row; even env ids keep the joint code and odd ids the teleop code."""
+    With --token each row keeps one encoder: env id modulo 2, or 3 when the human pack is loaded."""
     fs = (f.unsqueeze(0) + torch.arange(HZ + 1, device=f.device).unsqueeze(1)).flatten()
     B = f.shape[0]
     if getattr(pi, "token_in", False):
-        mode = (env % 2).to(dtype=torch.float32).unsqueeze(0).expand(HZ + 1, B).reshape(-1)
-        G = pi.tok(motion.goal_joint(fs, K), motion.goal_teleop(fs, K), mode).view(HZ + 1, B, -1)
+        ids = env.unsqueeze(0).expand(HZ + 1, B).reshape(-1)
+        mode = (ids % N_ENC).to(dtype=torch.float32)
+        gj, gt, human = motion.token_goals(fs, K)
+        G = pi.tok(gj, gt, mode, human).view(HZ + 1, B, -1)
+        # row 0 is the joint-encoder vector at the start frame, which the kin head reconstructs
+        g_kin = gj.view(HZ + 1, B, -1)[0]
     else:
         G = motion.goal(fs, K).view(HZ + 1, B, -1)
+        g_kin = None
     if args.ref_enc != "mlp":
-        return G, [None] * HZ
-    return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, B, -1)
+        return G, [None] * HZ, g_kin
+    return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, B, -1), g_kin
 
 
 def _reward_term(S, f, a, a_prev):
@@ -529,7 +604,9 @@ def real_returns(s, xi_n):
     disc = args.gamma ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
     f_end = w["f"][-1] + 1
     if getattr(pi, "token_in", False):
-        g_end = pi.tok(motion.goal_joint(f_end, K), motion.goal_teleop(f_end, K), (s["env"] % 2).to(dtype=torch.float32))
+        mode = (s["env"] % N_ENC).to(dtype=torch.float32)
+        gj, gt, human = motion.token_goals(f_end, K)
+        g_end = pi.tok(gj, gt, mode, human)
     else:
         g_end = motion.goal(f_end, K)
     X_end = critic_input_c(unflatten_state(w["s1"][-1]), f_end, xi_n, g_end)
@@ -580,25 +657,29 @@ def _mirror_windows(w: dict, n: int) -> dict:
 
 
 def wm_update():
-    w = buffer.sample_windows(args.wm_batch, args.wm_window)
-    if mirror is not None:
-        w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
-    S_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
-    loss, e_last = wm_err(S_hat, w["s1"], w["mask"])
-    opt_wm.zero_grad(set_to_none=True)
-    loss.backward()
-    gn = nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
-    if args.wm_guard > 0:  # skip an update whose loss is far above its running mean (or not finite)
-        l = loss.detach()
-        ok = torch.isfinite(l) & torch.isfinite(gn) & ((WM_EMA <= 0) | (l < args.wm_guard * WM_EMA))
-        WM_SKIP.add_((~ok).float())
-        WM_EMA.copy_(torch.where(ok, torch.where(WM_EMA > 0, 0.99 * WM_EMA + 0.01 * l, l), WM_EMA))
-        for p in wm.parameters():
-            if p.grad is not None:
-                p.grad.copy_(torch.where(ok, p.grad, 0.0))
-        opt_wm.step(ok=ok)
-    else:
-        opt_wm.step()
+    with probe.span("sample", dev):
+        w = buffer.sample_windows(args.wm_batch, args.wm_window)
+        if mirror is not None:
+            w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
+    with probe.span("rollout", dev):
+        S_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
+        loss, e_last = wm_err(S_hat, w["s1"], w["mask"])
+    with probe.span("backward", dev):
+        opt_wm.zero_grad(set_to_none=True)
+        loss.backward()
+        gn = nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
+    with probe.span("opt", dev):
+        if args.wm_guard > 0:  # skip an update whose loss is far above its running mean (or not finite)
+            l = loss.detach()
+            ok = torch.isfinite(l) & torch.isfinite(gn) & ((WM_EMA <= 0) | (l < args.wm_guard * WM_EMA))
+            WM_SKIP.add_((~ok).float())
+            WM_EMA.copy_(torch.where(ok, torch.where(WM_EMA > 0, 0.99 * WM_EMA + 0.01 * l, l), WM_EMA))
+            for p in wm.parameters():
+                if p.grad is not None:
+                    p.grad.copy_(torch.where(ok, p.grad, 0.0))
+            opt_wm.step(ok=ok)
+        else:
+            opt_wm.step()
     m = w["mask"][:, -1]
     return loss.detach() / args.wm_window, (e_last.detach() * m).sum() / m.sum().clamp(min=1)
 
@@ -776,79 +857,89 @@ CS = {}  # the policy step's imagined windows for the critic fit
 
 
 def policy_step():
-    s, h = sample_valid_starts(args.pi_batch)
-    S = unflatten_state(s["s"])
-    xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
-    xi_n = normalize_xi(xi)
-    with torch.no_grad():
-        o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
-    o_hist = mdp.add_noise(o_hist)
+    with probe.span("sample", dev):
+        s, h = sample_valid_starts(args.pi_batch)
+        S = unflatten_state(s["s"])
+        xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
+        xi_n = normalize_xi(xi)
+    with probe.span("obs", dev):
+        with torch.no_grad():
+            o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
+        o_hist = mdp.add_noise(o_hist)
     o_hist0 = o_hist
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
-    G_all, Z_all = _imag_goals(f, s["env"])
+    with probe.span("goals", dev):
+        G_all, Z_all, g_kin = _imag_goals(f, s["env"])
     g0, g = G_all[0], G_all[HZ]
     S0 = S
     Ss, As, Aps, Fs = [], [], [], []
-    for t in range(HZ):
-        Aps.append(a_prev)
-        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t])
-        Ss.append(S), As.append(a_prev), Fs.append(f)
-    flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
-    S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
-    f_all = flat(Fs)
-    A_flat, Ap_flat = flat(As), flat(Aps)
-    r, d = reward_term(S_all, f_all, A_flat, Ap_flat)
-    r, d = r.view(HZ, B), d.view(HZ, B)
-    v_boot = V(critic_input_c(S, f, xi_n, g))
-    # survival products as a loop (cumprod's backward reads the host)
-    J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=True)
-    r_sum = (c_t * r).detach().sum(0)
-    rews, dones = r.detach(), d.detach()
-    loss = -J.mean()
-    if args.sil > 0:
-        G_rec, rec_ok, a_rec = real_returns(s, xi_n)
-        with torch.no_grad():
-            A = (G_rec - V(critic_input_c(S0, s["f"], xi_n, g0))) * rec_ok
-            SIL_DIAG[0].copy_((A > 0).float().sum() / rec_ok.sum().clamp(min=1))
-            wgt = torch.clamp(A / (A.abs().mean() + 1e-6), 0, args.sil_wmax)
-        l_sil = (wgt * (((As[0] - a_rec) * ALPHA) ** 2).mean(-1)).mean()
-        loss = loss + args.sil * l_sil
-        SIL_DIAG[1].copy_(l_sil.detach())
-    if args.kp_aux > 0:
-        q_hat = pi.aux(pi.latent(o_hist0, G_all[0]))
-        l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
-        loss = loss + args.kp_aux * l_kp
-        KP_DIAG[0].copy_(l_kp.detach().sqrt())
-    if args.kin_aux > 0:
-        fut = motion.future_frames(s["f"], K)
-        nJ = robot.num_joints  # J above is the actor return, not the joint count
-        pred = pi.reconstruct(G_all[0]).view(-1, K, 2 * nJ)
-        pos = (pred[..., :nJ] - motion.q[fut]).square().mean()
-        vel = (pred[..., nJ:] - motion.qd[fut]).square().mean()
-        loss = loss + args.kin_aux * (pos + vel)
-        KIN_DIAG[0].copy_(pos.detach().sqrt())
-        KIN_DIAG[1].copy_(vel.detach().sqrt())
-    if GC_ON:
-        for St in Ss[:-1]:
-            for x in St:
-                x.retain_grad()
-    opt_pi.zero_grad(set_to_none=True)
-    loss.backward()
-    if GC_ON:
-        gc_T, gc_m = value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat)
-    gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
-    if args.pi_clip_value > 0:
-        nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
-    gated_step(opt_pi, gn)
-    if pi_avg is not None:
-        if int(pi_avg.n_averaged) > 0:
-            ema_update()
-        else:
-            pi_avg.update_parameters(pi)
-    set_requires_grad(wm, True)
-    set_requires_grad(critic, True)
+    with probe.span("imag", dev):
+        for t in range(HZ):
+            Aps.append(a_prev)
+            S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t])
+            Ss.append(S), As.append(a_prev), Fs.append(f)
+    with probe.span("rew", dev):
+        flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
+        S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
+        f_all = flat(Fs)
+        A_flat, Ap_flat = flat(As), flat(Aps)
+        r, d = reward_term(S_all, f_all, A_flat, Ap_flat)
+        r, d = r.view(HZ, B), d.view(HZ, B)
+        v_boot = V(critic_input_c(S, f, xi_n, g))
+        # survival products as a loop (cumprod's backward reads the host)
+        J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=True)
+        r_sum = (c_t * r).detach().sum(0)
+        rews, dones = r.detach(), d.detach()
+        loss = -J.mean()
+    with probe.span("aux", dev):
+        if args.sil > 0:
+            G_rec, rec_ok, a_rec = real_returns(s, xi_n)
+            with torch.no_grad():
+                A = (G_rec - V(critic_input_c(S0, s["f"], xi_n, g0))) * rec_ok
+                SIL_DIAG[0].copy_((A > 0).float().sum() / rec_ok.sum().clamp(min=1))
+                wgt = torch.clamp(A / (A.abs().mean() + 1e-6), 0, args.sil_wmax)
+            l_sil = (wgt * (((As[0] - a_rec) * ALPHA) ** 2).mean(-1)).mean()
+            loss = loss + args.sil * l_sil
+            SIL_DIAG[1].copy_(l_sil.detach())
+        if args.kp_aux > 0:
+            q_hat = pi.aux(pi.latent(o_hist0, G_all[0]))
+            l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
+            loss = loss + args.kp_aux * l_kp
+            KP_DIAG[0].copy_(l_kp.detach().sqrt())
+        if args.kin_aux > 0:
+            nJ = robot.num_joints  # J above is the actor return, not the joint count
+            pred = pi.reconstruct(G_all[0]).view(-1, K, 2 * nJ + 6)
+            tgt = g_kin.view(-1, K, 2 * nJ + 6)
+            pos = (pred[..., :nJ] - tgt[..., :nJ]).square().mean()
+            vel = (pred[..., nJ:2 * nJ] - tgt[..., nJ:2 * nJ]).square().mean()
+            ori = (pred[..., 2 * nJ:] - tgt[..., 2 * nJ:]).square().mean()
+            loss = loss + args.kin_aux * (pos + vel + ori)
+            KIN_DIAG[0].copy_(pos.detach().sqrt())
+            KIN_DIAG[1].copy_(vel.detach().sqrt())
+        if GC_ON:
+            for St in Ss[:-1]:
+                for x in St:
+                    x.retain_grad()
+    with probe.span("backward", dev):
+        opt_pi.zero_grad(set_to_none=True)
+        loss.backward()
+        if GC_ON:
+            with probe.span("gcons_t", dev):
+                gc_T, gc_m = value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat)
+        gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
+        if args.pi_clip_value > 0:
+            nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
+    with probe.span("opt", dev):
+        gated_step(opt_pi, gn)
+        if pi_avg is not None:
+            if int(pi_avg.n_averaged) > 0:
+                ema_update()
+            else:
+                pi_avg.update_parameters(pi)
+        set_requires_grad(wm, True)
+        set_requires_grad(critic, True)
     CS.update(S0=S0, Ss=[tuple(x.detach() for x in St) for St in Ss], f0=s["f"], Fs=Fs, G_all=G_all.detach(), xi_n=xi_n,
               rews=rews, dones=dones, gc=(gc_T, gc_m) if GC_ON else None)  # fmt: skip
     return loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
@@ -859,53 +950,56 @@ def critic_fit():
     S0, Ss, Fs, G_all, xi_n, rews, dones = (CS[k] for k in ("S0", "Ss", "Fs", "G_all", "xi_n", "rews", "dones"))
     B = S0[0].shape[0]
     v_loss = torch.zeros(())
-    with torch.no_grad():
-        S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i] for St in Ss])), 0).flatten(0, 1) for i in range(6))
-        f_c = torch.cat((CS["f0"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
-        g_c = G_all.flatten(0, 1)
-        xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-        X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
-    critic.norm.update(X)
-    with torch.no_grad():
-        if args.v_clip > 0:
-            v_raw = critic(X)
-            V_SAT.mul_(0.98).add_(0.02 * (v_raw.abs() > args.v_clip).float().mean())
-        if args.v_clip_raw:
-            targets = _clip_v(gae_targets_c(v_raw, rews, dones))
-        else:
-            targets = gae_targets_c(V(X), rews, dones)  # (H, B)
-    Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
-    n = Xf.shape[0]
-    mb = n // args.critic_minibatches
-    if GC_ON:
-        gc_T, gc_m = CS["gc"]
-        gc_scale = _gc_scale(S_c, B)
-        gc_S = tuple(x[B : HZ * B] for x in S_c)  # S_1 .. S_{H-1}
-        gc_f, gc_xi, gc_g = f_c[B : HZ * B], xi_c[B : HZ * B], g_c[B : HZ * B]
-    for ep in range(args.critic_epochs):
-        perm = torch.randperm(n, device=dev)
-        for i in range(args.critic_minibatches):
-            idx = perm[i * mb : (i + 1) * mb]
-            v_loss = critic_loss_c(Xf[idx], Yf[idx])
-            v_tot = v_loss
-            if GC_ON and ep < args.v_gcons_epochs:
-                gi = torch.randint(0, gc_m.shape[0], (min(args.v_gcons_n, gc_m.shape[0]),), device=dev)
-                sur, gc_err, gc_cos, gc_den = gcons_loss(tuple(x[gi] for x in gc_S), gc_f[gi], gc_xi[gi], gc_g[gi],
-                                                 tuple(x[gi] for x in gc_T), gc_m[gi], gc_scale)
-                v_tot = v_tot + args.v_gcons * sur
-                GC_DIAG[0].copy_(gc_err), GC_DIAG[1].copy_(gc_cos), GC_DIAG[2].copy_(gc_den)
-            opt_v.zero_grad(set_to_none=True)
-            v_tot.backward()
-            vgn = nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-            if args.v_guard > 0:  # skip a minibatch step whose loss is far above its running mean (or not finite)
-                l = v_loss.detach()
-                ok = torch.isfinite(l) & torch.isfinite(vgn) & ((V_EMA <= 0) | (l < args.v_guard * V_EMA))
-                V_SKIP.add_((~ok).float())
-                V_EMA.copy_(torch.where(ok, torch.where(V_EMA > 0, 0.99 * V_EMA + 0.01 * l, l), V_EMA))
-                opt_v.gflat.copy_(torch.where(ok, opt_v.gflat, 0.0))
-                opt_v.step(ok=ok)
+    with probe.span("targets", dev):
+        with torch.no_grad():
+            S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i] for St in Ss])), 0).flatten(0, 1) for i in range(6))
+            f_c = torch.cat((CS["f0"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
+            g_c = G_all.flatten(0, 1)
+            xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+            X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
+        critic.norm.update(X)
+        with torch.no_grad():
+            if args.v_clip > 0:
+                v_raw = critic(X)
+                V_SAT.mul_(0.98).add_(0.02 * (v_raw.abs() > args.v_clip).float().mean())
+            if args.v_clip_raw:
+                targets = _clip_v(gae_targets_c(v_raw, rews, dones))
             else:
-                opt_v.step()
+                targets = gae_targets_c(V(X), rews, dones)  # (H, B)
+        Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+        n = Xf.shape[0]
+        mb = n // args.critic_minibatches
+        if GC_ON:
+            gc_T, gc_m = CS["gc"]
+            gc_scale = _gc_scale(S_c, B)
+            gc_S = tuple(x[B : HZ * B] for x in S_c)  # S_1 .. S_{H-1}
+            gc_f, gc_xi, gc_g = f_c[B : HZ * B], xi_c[B : HZ * B], g_c[B : HZ * B]
+    with probe.span("fit", dev):
+        for ep in range(args.critic_epochs):
+            perm = torch.randperm(n, device=dev)
+            for i in range(args.critic_minibatches):
+                idx = perm[i * mb : (i + 1) * mb]
+                v_loss = critic_loss_c(Xf[idx], Yf[idx])
+                v_tot = v_loss
+                if GC_ON and ep < args.v_gcons_epochs:
+                    with probe.span("gcons", dev):
+                        gi = torch.randint(0, gc_m.shape[0], (min(args.v_gcons_n, gc_m.shape[0]),), device=dev)
+                        sur, gc_err, gc_cos, gc_den = gcons_loss(tuple(x[gi] for x in gc_S), gc_f[gi], gc_xi[gi], gc_g[gi],
+                                                         tuple(x[gi] for x in gc_T), gc_m[gi], gc_scale)
+                        v_tot = v_tot + args.v_gcons * sur
+                        GC_DIAG[0].copy_(gc_err), GC_DIAG[1].copy_(gc_cos), GC_DIAG[2].copy_(gc_den)
+                opt_v.zero_grad(set_to_none=True)
+                v_tot.backward()
+                vgn = nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+                if args.v_guard > 0:  # skip a minibatch step whose loss is far above its running mean (or not finite)
+                    l = v_loss.detach()
+                    ok = torch.isfinite(l) & torch.isfinite(vgn) & ((V_EMA <= 0) | (l < args.v_guard * V_EMA))
+                    V_SKIP.add_((~ok).float())
+                    V_EMA.copy_(torch.where(ok, torch.where(V_EMA > 0, 0.99 * V_EMA + 0.01 * l, l), V_EMA))
+                    opt_v.gflat.copy_(torch.where(ok, opt_v.gflat, 0.0))
+                    opt_v.step(ok=ok)
+                else:
+                    opt_v.step()
     return (v_loss.detach(),)
 
 
@@ -927,7 +1021,7 @@ env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.ga
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
-PROF_T = {"collect": 0.0, "wm": 0.0, "pi": 0.0, "n": 0}
+PROF_T = {"collect": 0.0, "wm": 0.0, "pi": 0.0, "page": 0.0, "n": 0}
 if PROFILE:
     for k in range(220):
         if k == 20:
@@ -970,23 +1064,30 @@ CG = {"calls": 0}  # the collection step: static tensors and the graph
 def _collect_core():
     """One collection step incl. the episode ends (bin statistics, masked resets), on the static tensors of CG (the
     body of the collection graph)."""
-    o = env.observe()
+    with probe.span("obs", dev):
+        o = env.observe()
     fresh = env.ep_step == 0
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
-    if getattr(pi, "token_in", False):
-        mode = (torch.arange(env.f.shape[0], device=env.f.device) % 2).to(dtype=torch.float32)
-        gj, gt = motion.goal_joint(env.f, K), motion.goal_teleop(env.f, K)
-        pi.tok.joint_norm.update(gj)
-        pi.tok.tele_norm.update(gt)
-        g = pi.tok(gj, gt, mode)
-    else:
-        g = motion.goal(env.f, K)
-    pi.obs_norm.update(o)
-    pi.goal_norm.update(g)
-    a = pi(oh_new, g)
-    a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
-    out = env.step_core(a)
+    with probe.span("goal", dev):
+        if getattr(pi, "token_in", False):
+            ids = torch.arange(env.f.shape[0], device=env.f.device)
+            gj, gt, gh = motion.token_goals(env.f, K)
+            pi.tok.joint_norm.update(gj)
+            pi.tok.tele_norm.update(gt)
+            if gh is not None:
+                pi.tok.human_norm.update(gh)
+            mode = (ids % N_ENC).to(dtype=torch.float32)
+            g = pi.tok(gj, gt, mode, gh)
+        else:
+            g = motion.goal(env.f, K)
+        pi.obs_norm.update(o)
+        pi.goal_norm.update(g)
+    with probe.span("actor", dev):
+        a = pi(oh_new, g)
+        a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
+    with probe.span("step", dev):
+        out = env.step_core(a)
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
     wm_in, wm_out, wm_inc = wm_norm_data_c(S0, S1, out["a"], out["a_prev"], out["xi"])
@@ -1000,7 +1101,8 @@ def _collect_core():
     core = {"done": out["done"], "term": out["term"], "f": out["f"], "r_mean": out["r"].mean() / 0.1}
     if ALLOC is not None:
         ALLOC.observe(out["f"], out["r"], out["term"])
-    out = env.step_tail_masked(out)  # writes f, ep_step, a_prev in place
+    with probe.span("tail", dev):
+        out = env.step_tail_masked(out)  # writes f, ep_step, a_prev in place
     n = out["n_done"]
     nan = torch.full((), float("nan"), device=dev)
     core.update(ep_len=torch.where(n > 0, out["ep_len_sum"] / n.clamp(min=1), nan),
@@ -1056,13 +1158,14 @@ def collect_graphed_step():
 @torch.no_grad()
 def collect(n_steps: int, stats: dict):
     global sim_steps
-    for _ in range(n_steps):
-        core = collect_graphed_step()
-        sim_steps += args.num_envs
-        stats["r"].append(core["r_mean"].clone())
-        # every step appends; steps without an ended episode carry NaN means (skipped in the log)
-        for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum")):
-            stats[k_s].append(core[k_c].clone())
+    with probe.span("collect", dev):
+        for _ in range(n_steps):
+            core = collect_graphed_step()
+            sim_steps += args.num_envs
+            stats["r"].append(core["r_mean"].clone())
+            # every step appends; steps without an ended episode carry NaN means (skipped in the log)
+            for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum")):
+                stats[k_s].append(core[k_c].clone())
 
 
 assert not env.push_enabled, "the collection graph: no pushes"
@@ -1115,11 +1218,15 @@ def unpack(b: torch.Tensor, tensors: list, wire: list):
 
 class Link:
     """--pipeline: a message from one GPU to the other through pinned host memory, on side streams of both GPUs, so the
-    transfer overlaps both GPUs' work (no peer access between the GPUs; the PCIe link of one can be narrow)."""
+    transfer overlaps both GPUs' work. Without P2P the copies stay host-side; they are still cheap next to the compute."""
 
     def __init__(self, src: str, dst: str):
         self.src, self.dst = src, dst
-        self.s_src, self.s_dst = torch.cuda.Stream(src), torch.cuda.Stream(dst)
+        try:
+            self.s_src = torch.cuda.Stream(src, priority=-1)
+            self.s_dst = torch.cuda.Stream(dst, priority=-1)
+        except RuntimeError:
+            self.s_src, self.s_dst = torch.cuda.Stream(src), torch.cuda.Stream(dst)
         self.host = self.buf = None
         self.arrived, self.consumed = torch.cuda.Event(), torch.cuda.Event()
         self.pending = None  # the size and metadata of a message sent and not yet received
@@ -1267,6 +1374,9 @@ else:
 
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
 collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
+if probe.ENABLED:
+    torch.cuda.synchronize(dev)
+    probe.dump(0, "warmup")
 if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
@@ -1296,6 +1406,35 @@ def _save_atomic(obj, path):
     os.replace(path + ".tmp", path)
 
 
+# one collect queued early, so cuda:0 keeps working while cuda:1 finishes the policy step
+PRE = {"n": None, "stats": None}
+
+
+def _page_async():
+    """Load the next clips on a side thread. The copy of the frame index is ordered after collection; the learner is
+    not held up by it."""
+    if not getattr(motion, "paged", False):
+        return None, None
+    if getattr(motion, "_keep_pin", None) is None or motion._keep_pin.shape != env.f.shape:
+        motion._keep_pin = torch.empty(env.f.shape, dtype=torch.long, pin_memory=True)
+        motion._keep_ev = torch.cuda.Event()
+        motion._clip_start_h = motion.clip_start.detach().cpu()
+    motion._keep_pin.copy_(env.f, non_blocking=True)
+    motion._keep_ev.record()
+    err: list = []
+
+    def _run():
+        try:
+            with probe.span("page.async"):
+                motion._keep_ev.synchronize()
+                c = torch.searchsorted(motion._clip_start_h, motion._keep_pin.reshape(-1), right=True).sub(1)
+                motion.prepare_replenish(64, [int(x) for x in torch.unique(c).tolist()])
+        except Exception as exc:
+            err.append(exc)
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    return th, err
 t_start = time.time() - wall_offset
 next_ckpt_s = wall_offset + args.ckpt_minutes * 60
 t_log = time.time()
@@ -1329,16 +1468,18 @@ for it in range(start_it, args.iterations):
     step_acc += 1.0 / args.utd
     n = int(step_acc)
     step_acc -= n
-    if PROFILE:
-        torch.cuda.synchronize()
-        _t = time.perf_counter()
-    if args.pipeline:
-        PIPE.recv_pi()
-    collect(n, stats)
-    if PROFILE:
-        torch.cuda.synchronize()
-        PROF_T["collect"] += time.perf_counter() - _t
-        _t = time.perf_counter()
+    _tw = time.perf_counter() if probe.ENABLED else None
+    if PRE["n"] is None:
+        if args.pipeline:
+            with probe.span("pipe.recv_pi", dev):
+                PIPE.recv_pi()
+        collect(n, stats)
+    else:
+        for k, v in PRE["stats"].items():
+            stats[k].extend(v)
+        PRE["n"] = None
+    # the page thread waits for this collect on its own; the learner starts without that sync
+    page_th, page_err = _page_async() if args.pipeline else (None, None)
     if POLICY_START is None and it + 1 >= args.wm_only_iters:
         POLICY_START = args.wm_only_iters
         print(f"policy updates start at iteration {POLICY_START}", flush=True)
@@ -1348,47 +1489,70 @@ for it in range(start_it, args.iterations):
         with torch.cuda.device(ldev):
             if args.pipeline:
                 # learner uses the previous actor message; this iter's collect/wm continue on cuda:0
-                PIPE.recv_actor()
-                pl, ir, gn, surv = policy_step_g()
-                PIPE.send_pi()
-                (vl,) = critic_fit_g()
+                with probe.span("pipe.recv_actor", ldev):
+                    PIPE.recv_actor()
+                with probe.span("policy", ldev):
+                    pl, ir, gn, surv = policy_step_g()
+                with probe.span("pipe.send_pi", ldev):
+                    PIPE.send_pi()
+                with probe.span("critic", ldev):
+                    (vl,) = critic_fit_g()
             else:
                 if getattr(motion, "paged", False):
                     motion.replenish(64, keep=env.f)
-                for _ in range(args.wm_batches):
-                    l, e8 = wm_update_g()
+                with probe.span("wm", dev):
+                    for _ in range(args.wm_batches):
+                        l, e8 = wm_update_g()
                 agg["wm"].append(l), agg["wm8"].append(e8)
-                pl, vl, ir, gn, surv = policy_update_g()
+                with probe.span("policy", dev):
+                    pl, vl, ir, gn, surv = policy_update_g()
         if pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
     elif args.pipeline:
-        PIPE.recv_actor()
+        with probe.span("pipe.recv_actor", ldev):
+            PIPE.recv_actor()
     if args.pipeline:
-        for _ in range(args.wm_batches):
-            l, e8 = wm_update_g()
+        with probe.span("wm", dev):
+            for _ in range(args.wm_batches):
+                l, e8 = wm_update_g()
         agg["wm"].append(l), agg["wm8"].append(e8)
         if getattr(motion, "paged", False):
-            motion.replenish(64, keep=env.f)
+            with probe.span("page.join"):
+                if page_th is not None:
+                    page_th.join()
+                    if page_err:
+                        raise page_err[0]
+                    motion.commit_replenish()
+                else:
+                    motion.replenish(64, keep=env.f)
+            # next collect runs on cuda:0 while cuda:1 is still in the policy / critic graph
+            if it + 1 < args.iterations:
+                n2 = int(step_acc + 1.0 / args.utd)
+                side = {k: [] for k in stats}
+                with probe.span("pipe.recv_pi", dev):
+                    PIPE.recv_pi()
+                collect(n2, side)
+                PRE["n"], PRE["stats"] = n2, side
             torch.cuda.synchronize(ldev)
             motion.mirror_cache(PL["motion"])
         torch.cuda.synchronize(dev)
-        PIPE.send_actor(n)
+        with probe.span("pipe.send_actor", dev):
+            PIPE.send_actor(n)
     elif POLICY_START is None or it < POLICY_START:
         if getattr(motion, "paged", False):
             motion.replenish(64, keep=env.f)
-        for _ in range(args.wm_batches):
-            l, e8 = wm_update_g()
+        with probe.span("wm", dev):
+            for _ in range(args.wm_batches):
+                l, e8 = wm_update_g()
         agg["wm"].append(l), agg["wm8"].append(e8)
-    if PROFILE:
-        torch.cuda.synchronize()
-        PROF_T["pi"] += time.perf_counter() - _t
-        PROF_T["n"] += 1
-        if PROF_T["n"] % args.log_every == 0:
-            k = PROF_T["n"]
-            print(f"profile it {it + 1}: collect {1000 * PROF_T['collect'] / k:.1f} ms, world model "
-                  f"{1000 * PROF_T['wm'] / k:.1f} ms, policy {1000 * PROF_T['pi'] / k:.1f} ms per iteration", flush=True)
-            PROF_T.update(collect=0.0, wm=0.0, pi=0.0, n=0)
+    if probe.ENABLED:
+        torch.cuda.synchronize(dev)
+        torch.cuda.synchronize(ldev)
+        wall = (time.perf_counter() - _tw) * 1000.0
+        extra = f"wall {wall:.0f} ms"
+        probe.dump(it + 1, extra)
+        probe.save(os.path.join(args.log_dir, "profile.log"))
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (NaN = no episode end)
@@ -1430,8 +1594,10 @@ for it in range(start_it, args.iterations):
     timed = args.ckpt_minutes > 0 and wall >= next_ckpt_s
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
-    final_ck = it + 1 == args.iterations or out_of_time
-    if not final_ck and ((it + 1) % args.ckpt_every == 0 or timed or it + 1 in CKPT_AT):
+    final_ck = (not args.precompile) and (it + 1 == args.iterations or out_of_time)
+    if args.precompile:
+        pass  # inductor cache is the artifact; do not write last.pt over a real run
+    elif not final_ck and ((it + 1) % args.ckpt_every == 0 or timed or it + 1 in CKPT_AT):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi_l.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -1460,5 +1626,19 @@ for it in range(start_it, args.iterations):
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
         break
+    if args.precompile:
+        graphs = [("collect", CG.get("graph")), ("wm_update", wm_update_g.graph)]
+        if args.pipeline:
+            graphs += [("policy_step", policy_step_g.graph), ("critic_fit", critic_fit_g.graph)]
+        else:
+            graphs += [("policy_update", policy_update_g.graph)]
+        missing = [n for n, g in graphs if g is None]
+        if not missing:
+            print(f"precompile: all CUDA graphs captured at it {it + 1}; "
+                  f"inductor cache {COMPILE_CACHE_DIR}  (same --pipeline / --num_envs / --amp / batch sizes reuse it)",
+                  flush=True)
+            break
+        if (it + 1) % args.log_every == 0:
+            print(f"precompile: waiting for {', '.join(missing)}", flush=True)
 ckpt_wait(drain=True)  # every background checkpoint written (a failed write raises here: non-zero exit)
 CKPT_POOL.shutdown()

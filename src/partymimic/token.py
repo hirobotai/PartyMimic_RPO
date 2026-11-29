@@ -1,7 +1,7 @@
-"""Shared motion token: two encoders, one FSQ code (SONIC's 2 x 32).
+"""Shared motion token: SONIC's encoders, one FSQ code (2 x 32).
 
-The full-body joint reference and the teleop reference (left wrist, right wrist, head, plus the lower body) each
-go through their own MLP. One of the two outputs is quantized; the decoder and the critic see only that 64-d code.
+The joint encoder, the teleop encoder, and (when the 26-point pack is loaded) the human encoder each go through
+their own MLP. One of the outputs is quantized. The decoder and the critic see only that 64-d code.
 """
 
 from __future__ import annotations
@@ -26,28 +26,37 @@ def fsq(z: torch.Tensor) -> torch.Tensor:
 
 
 class MotionTokenizer(nn.Module):
-    """``mode`` is 0 for the joint encoder and 1 for the teleop encoder, one value per row."""
+    """``mode`` is 0 joint, 1 teleop, 2 human, one value per row."""
 
-    def __init__(self, joint_dim: int, tele_dim: int, hidden):
+    def __init__(self, joint_dim: int, tele_dim: int, hidden, human_dim: int = 0):
         super().__init__()
         self.joint = mlp(joint_dim, list(hidden), TOKEN_DIM)
         self.tele = mlp(tele_dim, list(hidden), TOKEN_DIM)
         self.joint_norm = RunningNorm(joint_dim)
         self.tele_norm = RunningNorm(tele_dim)
+        self.human = mlp(human_dim, list(hidden), TOKEN_DIM) if human_dim else None
+        self.human_norm = RunningNorm(human_dim) if human_dim else None
 
-    def forward(self, joint_goal: torch.Tensor, tele_goal: torch.Tensor, mode: torch.Tensor) -> torch.Tensor:
+    def forward(self, joint_goal: torch.Tensor, tele_goal: torch.Tensor, mode: torch.Tensor,
+                human_goal: torch.Tensor | None = None) -> torch.Tensor:
         zj = run_mlp(self.joint, self.joint_norm(joint_goal))
         zt = run_mlp(self.tele, self.tele_norm(tele_goal))
-        m = mode.reshape(-1, 1).to(zj.dtype)
-        return fsq((1.0 - m) * zj + m * zt)
+        m = mode.reshape(-1, 1)
+        z = (m == 0).to(zj.dtype) * zj + (m == 1).to(zj.dtype) * zt
+        if self.human is not None:
+            zh = run_mlp(self.human, self.human_norm(human_goal))
+            z = z + (m == 2).to(zj.dtype) * zh
+        return fsq(z)
 
 
 def policy_reference(pi: nn.Module, motion, f: torch.Tensor, K: int, env_ids: torch.Tensor) -> torch.Tensor:
     """What ``Policy.forward`` reads as its goal: the 64-d token when the policy has a tokenizer, else the raw goal.
 
-    Even env ids use the joint encoder, odd ids the teleop encoder (the same split as training).
+    Env id modulo the number of encoders selects joint, teleop, or human, the same split as training.
     """
     if getattr(pi, "token_in", False):
-        mode = (env_ids % 2).to(device=f.device, dtype=torch.float32).reshape(-1)
-        return pi.tok(motion.goal_joint(f, K), motion.goal_teleop(f, K), mode)
+        n = 3 if getattr(motion, "has_human", False) and pi.tok.human is not None else 2
+        mode = (env_ids % n).to(device=f.device, dtype=torch.float32).reshape(-1)
+        joint, tele, human = motion.token_goals(f, K)
+        return pi.tok(joint, tele, mode, human if n == 3 else None)
     return motion.goal(f, K)

@@ -30,7 +30,7 @@ import partymimic.networks as networks
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import obs_dim
 from partymimic.motion import CONTROL_DT, MotionLib
-from partymimic.networks import Policy, policy_kwargs
+from partymimic.networks import Policy, policy_kwargs, token_dims_from_state
 from partymimic.robot import RobotSpec, get_robot
 from partymimic.rotations import mat_to_quat
 
@@ -162,8 +162,10 @@ def export_token(ck: dict, robot, out: str, ckpt: str) -> None:
     J = robot.num_joints
     networks.AMP_DTYPE = None
     widths = lambda key: tuple(int(x) for x in a_.get(key, "2048,1024,512,256").split(","))  # noqa: E731
+    kw = policy_kwargs(a_, robot)
+    kw.update(token_dims_from_state(ck["pi"]))
     pi = Policy(obs_dim(J), K * (15 + 2 * J), J, hist=Hh, enc_hidden=widths("enc_hidden"),
-                dec_hidden=widths("dec_hidden"), **policy_kwargs(a_, robot))
+                dec_hidden=widths("dec_hidden"), **kw)
     pi.load_state_dict(ck["pi"])
     pi.eval()
     model = TokenActor(pi).eval()

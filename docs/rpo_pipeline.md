@@ -109,11 +109,12 @@ HDMI=/path/to/hdmi/soma_uniform_clean bash scripts/train_rpo.sh logs/rpo \
 |---|---|
 | `--pipeline` | 作者可选双卡：cuda:0 采集+世界模型，cuda:1 策略+critic，晚 1 个 iteration |
 | `--eager` | 关掉 `torch.compile` 和 CUDA graph，只适合短测 |
+| `--precompile` | 跑到 CUDA graph 录完就退出，把 inductor/triton 缓存写到 `~/.cache/partymimic/torchinductor`；之后同样形状的训练进程复用，不必每次编 15 min |
 | `--resume last.pt` | 续权重和优化器。`ckpt_*.pt` 往往只有策略，不能 `--init` 当完整 ckpt |
 
 作者论文配方是单卡、默认环境数、不强制 `--pipeline`。`--pipeline` 用来叠采集和策略更新，不是为了两边显存均分。
 
-`torch.compile` 的 CUDA graph **不能**写进 `last.pt`。AOTAutograd 缓存跨进程序列化可能失败，换进程后往往会再编译。正式长训不要加 `--eager`。编译期不要并行开多个训练进程。
+CUDA graph **不能**写进 `last.pt`。inductor 缓存默认在 `~/.cache/partymimic/torchinductor`（不要用 `/tmp`，重启会丢）。第一次仍要编；先跑 `--precompile --pipeline`，以后同 `--num_envs` / `--amp` / batch 的进程走缓存。`PM_COMPILE_THREADS` 随主机内存自动封顶（不要用 PyTorch 默认的 nproc）。qpos pack 在 MemAvailable 够时预载进 RAM（`PM_MOTION_PRELOAD=0` 可改回 mmap）。两卡无 P2P 时跨卡仍走 pinned host。正式长训不要加 `--eager`。
 
 ## 评估 / 部署 / 看视频
 

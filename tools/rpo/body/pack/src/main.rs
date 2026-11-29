@@ -691,14 +691,31 @@ fn pack(bvh_root: &Path, qpos_root: &Path, out_dir: &Path, limit: usize, threads
                         break;
                     }
                     let job = &jobs[i];
-                    let clip = load_clip(&job.bvh).unwrap_or_else(|e| panic!("{e}"));
-                    if clip.frames as i64 != job.frames {
-                        panic!(
-                            "{}: resampled {} frames, qpos has {}",
+                    let mut clip = load_clip(&job.bvh).unwrap_or_else(|e| panic!("{e}"));
+                    let want = job.frames as usize;
+                    if clip.frames != want {
+                        // One retarget is shorter than its BVH. Keep the shared 50 Hz clock:
+                        // extra human frames are past the end of qpos, missing ones repeat the last pose.
+                        eprintln!(
+                            "length {}: human {} frames, qpos {want}",
                             job.bvh.display(),
-                            clip.frames,
-                            job.frames
+                            clip.frames
                         );
+                        let pc = 26 * 3;
+                        if clip.frames > want {
+                            clip.pos.truncate(want * pc);
+                            clip.quat.truncate(want * 4);
+                        } else if clip.frames > 0 {
+                            let last_p = clip.pos[clip.pos.len() - pc..].to_vec();
+                            let last_q = clip.quat[clip.quat.len() - 4..].to_vec();
+                            clip.pos.resize(want * pc, 0.0);
+                            clip.quat.resize(want * 4, 0.0);
+                            for f in clip.frames..want {
+                                clip.pos[f * pc..(f + 1) * pc].copy_from_slice(&last_p);
+                                clip.quat[f * 4..(f + 1) * 4].copy_from_slice(&last_q);
+                            }
+                        }
+                        clip.frames = want;
                     }
                     let pos_off = pos_at as u64 + job.start as u64 * 26 * 3 * 4;
                     let quat_off = quat_at as u64 + job.start as u64 * 4 * 4;

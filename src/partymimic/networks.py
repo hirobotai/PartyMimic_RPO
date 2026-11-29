@@ -314,7 +314,7 @@ class Policy(nn.Module):
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  ref_enc: str = "mlp", goal_frames: int = 10, xattn_dim: int = 128, xattn_heads: int = 4,
                  obs_err: int = 0, kp_skip=None, kp_aux: int = 0, joint_dim: int = 0, tele_dim: int = 0,
-                 kin_dim: int = 0):  # fmt: skip
+                 human_dim: int = 0, kin_dim: int = 0):  # fmt: skip
         super().__init__()
         self.hist, self.obs_err = hist, obs_err
         base = obs_dim - obs_err
@@ -328,7 +328,7 @@ class Policy(nn.Module):
         if self.token_in:
             from .token import TOKEN_DIM, MotionTokenizer
 
-            self.tok = MotionTokenizer(joint_dim, tele_dim, enc_hidden)
+            self.tok = MotionTokenizer(joint_dim, tele_dim, enc_hidden, human_dim)
             self.enc = self.tok  # Muon groups the tokenizer with the decoder
             z_dim = TOKEN_DIM
             goal_dim = TOKEN_DIM
@@ -402,7 +402,7 @@ class Policy(nn.Module):
         return self.forward(obs_hist, token)
 
     def reconstruct(self, token: torch.Tensor) -> torch.Tensor:
-        """Future joint positions and velocities from the code alone, shape (B, K * 2 * J), q then qd per frame."""
+        """The joint-encoder vector from the code alone: per 0.1 s frame, q, unscaled qd, root 6D."""
         if self.kin is None:
             raise RuntimeError("this policy has no kinematic head")
         return run_mlp(self.kin, token)
@@ -441,6 +441,27 @@ def check_pruned(a_: dict, nets_only: bool = False, what: str = "this run") -> N
         raise ValueError(f"{what} uses switches that this code does not have: {bad}")
 
 
+def token_dims_from_state(sd: dict) -> dict:
+    """Tokenizer / kin widths from a Policy state_dict.
+
+    Older HDMI runs used a wider joint/tele layout than ``policy_kwargs``; export and replay must follow the file.
+    """
+    out = {}
+    j = sd.get("tok.joint.0.weight")
+    t = sd.get("tok.tele.0.weight")
+    h = sd.get("tok.human.0.weight")
+    if j is not None:
+        out["joint_dim"] = int(j.shape[1])
+    if t is not None:
+        out["tele_dim"] = int(t.shape[1])
+    if h is not None:
+        out["human_dim"] = int(h.shape[1])
+    kin = [(int(k.split(".")[1]), v) for k, v in sd.items() if k.startswith("kin.") and k.endswith(".bias")]
+    if kin:
+        out["kin_dim"] = int(max(kin)[1].shape[0])
+    return out
+
+
 def policy_kwargs(a_: dict, robot) -> dict:
     """Policy keyword arguments of a run with the training arguments ``a_``."""
     check_pruned(a_, nets_only=True)
@@ -454,13 +475,15 @@ def policy_kwargs(a_: dict, robot) -> dict:
 
         kw["obs_err"] = obs_err_dim(a_.get("interface", "joint"), a_.get("obs_err", "none"))
     if token:
-        keys = ("thigh", "knee", "ankle", "torso", "waist")
-        lower = sum(1 for n in robot.joint_names if any(k in n for k in keys))
+        from .motion import HUMAN_JOINTS, LEG_DOF, human_joint_indices
+
         K = int(a_["goal_frames"])
-        kw["joint_dim"] = K * (15 + 2 * robot.num_joints)
-        kw["tele_dim"] = K * (2 * lower + 33)
+        kw["joint_dim"] = K * (2 * robot.num_joints + 6)
+        kw["tele_dim"] = K * 2 * LEG_DOF + 3 * 3 + 3 * 4
+        if a_.get("human_token"):
+            kw["human_dim"] = K * (HUMAN_JOINTS * 3 + 6 + len(human_joint_indices(robot.joint_names)))
         if float(a_.get("kin_aux") or 0) > 0:
-            kw["kin_dim"] = K * 2 * robot.num_joints
+            kw["kin_dim"] = kw["joint_dim"]
     else:
         if a_.get("kp_skip", False):
             kw["kp_skip"] = (robot.action_scale_list(), tuple(int(x) for x in a_["kp_hidden"].split(",")))

@@ -21,5 +21,6 @@ results/
 *.pdf
 # virtual environment
 .venv/
-# rust build of the BVH packer
+# rust build of the BVH packer and the paged FK helper
 tools/rpo/body/pack/target/
+tools/rpo/pagekin/target/

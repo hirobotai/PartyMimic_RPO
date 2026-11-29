@@ -14,15 +14,60 @@ from typing import Callable
 import numpy as np
 import torch
 
-from . import terrain
+from . import probe, terrain
 from .kinematics import Kinematics
 from .robot import MotionArrays, RobotSpec
-from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
+from . import pagekin
+from .rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
 
 CONTROL_DT = 0.02
+# SONIC release time grids at 50 Hz. Robot encoders step 0.1 s and include the current frame
+# (t, t+5, ...). The SMPL encoder steps 0.02 s (t .. t+9).
+SONIC_SKIP = 5
+SMPL_SKIP = 1
+LEG_DOF = 12  # both legs, no waist: SONIC's command_multi_future_lower_body
+HUMAN_JOINTS = 26  # NOVA points in .pm_soma.npy, same names and order as SONIC's SOMA encoder.
+# +90 deg about X, SONIC's Y-up to Z-up. Maps (x, y, z) to (x, -z, y).
+_Y_UP_TO_Z = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
+# SONIC remove_bvh_base_rot. wxyz. BVH rest is the conjugate of SMPL's (0.5,0.5,0.5,0.5), so the
+# multiply is by the SMPL base itself. remove_smpl_base_rot is the other direction and does not belong here.
+_BVH_BASE_WXYZ = (0.5, 0.5, 0.5, 0.5)
+# SONIC joint_pos_multi_future_wrist_*: Isaac order 23..28.
+_SONIC_WRIST = (
+    "left_wrist_roll_joint",
+    "right_wrist_roll_joint",
+    "left_wrist_pitch_joint",
+    "right_wrist_pitch_joint",
+    "left_wrist_yaw_joint",
+    "right_wrist_yaw_joint",
+)
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
 LAZY_FK_FRAMES = 20_000_000  # above this many frames the tracked-body states are not stored (PM_LAZY_FK=0/1 forces)
 PAGE_FILES = 4096  # more clips than this: GPU cache + sample the full file list (PM_MOTION_PAGE=0/1 forces)
+
+
+def _host_mem_gb(available: bool = False) -> float:
+    if available:
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / (1024 * 1024)
+        except OSError:
+            pass
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1 << 30)
+    except (ValueError, OSError):
+        return 0.0
+
+
+def _page_threads() -> int:
+    env = os.environ.get("PM_PAGE_THREADS")
+    if env:
+        return int(env)
+    nproc = os.cpu_count() or 8
+    ram = _host_mem_gb()
+    return 8 if ram < 24 else max(8, min(16, nproc // 4))
 
 
 GOAL_Q_OFFSET = 15  # index of the joint positions q(f+1) in the goal vector (first future frame: dp 3, rot 6, v 3, w 3, then q)
@@ -52,6 +97,67 @@ def distal_arm_links(tracked: tuple[str, ...] | list[str]) -> tuple[str, str]:
         else:
             raise KeyError(f"no distal arm link for {side} in {tuple(tracked)}")
     return out[0], out[1]
+
+
+def leg_indices(joint_names: tuple[str, ...] | list[str]) -> list[int]:
+    """12 leg joints in SONIC's MuJoCo order: hip pitch, roll, yaw, knee, ankle pitch, ankle roll, left then right.
+
+    RPO calls the hip 'thigh'. Waist and torso are not part of this set."""
+    keys = (
+        ("hip_pitch", "thigh_pitch"),
+        ("hip_roll", "thigh_roll"),
+        ("hip_yaw", "thigh_yaw"),
+        ("knee_joint",),
+        ("ankle_pitch",),
+        ("ankle_roll",),
+    )
+    out = []
+    for side in ("left", "right"):
+        for opts in keys:
+            hits = [i for i, n in enumerate(joint_names) if n.startswith(side + "_") and any(k in n for k in opts)]
+            if len(hits) != 1:
+                raise KeyError(f"{side} {opts}: {hits}")
+            out.append(hits[0])
+    return out
+
+
+def point_offsets(link_names: tuple[str, ...]) -> tuple[tuple[float, float, float], ...]:
+    """Body-frame offsets of the 3 teleop points. G1 uses SONIC's wrist and torso numbers. RPO's arm end is
+    elbow_yaw, so those links use the measured end-cap and the torso top instead of G1's 0.18 m / 0.35 m."""
+    wrist = any("wrist" in n for n in link_names)
+    rows = []
+    for n in link_names:
+        if "wrist" in n and n.startswith("left"):
+            rows.append((0.18, -0.025, 0.0))
+        elif "wrist" in n:
+            rows.append((0.18, 0.025, 0.0))
+        elif "elbow_yaw" in n:
+            rows.append((0.137693, 0.0, 0.0))
+        elif wrist:
+            rows.append((0.0, 0.0, 0.35))
+        else:
+            rows.append((0.0, 0.0, 0.341676))
+    return tuple(rows)
+
+
+def human_joint_indices(joint_names: tuple[str, ...] | list[str]) -> list[int]:
+    """Joint positions concatenated on the human encoder's 0.02 s grid, after the points and the root 6D.
+
+    SONIC's slot is the six wrist joints. A robot without those joints uses elbow pitch and yaw, which are
+    the last arm joints it has. The count is 6 or 4, not a renamed copy of the missing wrists.
+    """
+    names = list(joint_names)
+    if all(n in names for n in _SONIC_WRIST):
+        return [names.index(n) for n in _SONIC_WRIST]
+    elbow = (
+        "left_elbow_pitch_joint",
+        "right_elbow_pitch_joint",
+        "left_elbow_yaw_joint",
+        "right_elbow_yaw_joint",
+    )
+    if all(n in names for n in elbow):
+        return [names.index(n) for n in elbow]
+    return []
 
 
 def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
@@ -154,6 +260,7 @@ class MotionLib:
         fr = torch.arange(self.num_frames, device=device)
         self.frame_bin = torch.searchsorted(self.bin_start, fr, right=True) - 1
         del fr
+        self._bind_soma()
 
     def _init_paged(self, files: list[str], load_motion: Callable[[str], MotionArrays], kin: Kinematics, device: str) -> None:
         """Keep the full clip list; put a GPU cache of clips and draw resets from that cache, which is refilled
@@ -183,6 +290,11 @@ class MotionLib:
         self._slot_clip = torch.full((n_slots,), -1, dtype=torch.long, device=device)
         self._slot_tick = torch.zeros(n_slots, dtype=torch.long, device=device)
         self._clip_slot = torch.full((len(files),), -1, dtype=torch.long, device=device)
+        # host copies so replenish can pick slots without a device sync per clip
+        self._slot_clip_h = [-1] * n_slots
+        self._slot_tick_h = [0] * n_slots
+        self._clip_slot_h = [-1] * len(files)
+        self._len_h = lens
         self._tick = 1
         z = lambda *s, **k: torch.zeros(*s, device=device, **k)  # noqa: E731
         self._c_root_p, self._c_root_R = z(n_slots, pad, 3), z(n_slots, pad, 3, 3)
@@ -211,13 +323,23 @@ class MotionLib:
         g.manual_seed(int(os.environ.get("PM_MOTION_SEED", "0")))
         pick = torch.randperm(len(files), generator=g)[:n_slots].tolist()
         t0 = time.time()
-        for slot, cid in enumerate(pick):
-            self._page_in(cid, slot)
-            if (slot + 1) % 256 == 0 or slot + 1 == n_slots:
-                print(f"motion cache: filled {slot + 1}/{n_slots} in {time.time() - t0:.0f}s", flush=True)
+        step = 64
+        for i in range(0, len(pick), step):
+            chunk = list(enumerate(pick[i : i + step], i))
+            baked = self._bake_clips([c for _, c in chunk], soma=False)
+            if baked is None:
+                for slot, cid in chunk:
+                    self._page_in(cid, slot)
+            else:
+                for (slot, cid), cpu in zip(chunk, baked):
+                    self._commit_cpu(slot, cid, cpu)
+            done = min(i + step, len(pick))
+            if done % 256 == 0 or done == len(pick):
+                print(f"motion cache: filled {done}/{n_slots} in {time.time() - t0:.0f}s", flush=True)
         self._dirty_slots.clear()  # learner copy takes a full snapshot; later mirrors are dirty slots only
         print(f"motion cache: {len(files)} clips, {self.num_frames} frames, {n_slots} GPU slots x {pad} "
               f"({n_slots * pad * bytes_f / (1 << 20):.0f} MB)", flush=True)
+        self._bind_soma()
 
     def _bind_paged_views(self) -> None:
         self.clip_id = _SearchIndex(self.clip_start)
@@ -228,6 +350,11 @@ class MotionLib:
         self.root_v_local, self.root_w_local = _PagedAttr(self, "_c_v_local"), _PagedAttr(self, "_c_w_local")
         self.root_gz = _PagedAttr(self, "_c_gz")
         self.body_p, self.body_R, self.body_v, self.body_w = (_LazyBodies(self, k) for k in range(4))
+        # these views close over a library; a GPU copy must point at itself, not the library it was copied from
+        if getattr(self, "kp", None) is not None:
+            self.kp_p, self.kp_R = _LazyBodies(self, 0, self.kp), _LazyBodies(self, 1, self.kp)
+        if getattr(self, "tele_idx", None) is not None:
+            self.tele_p, self.tele_R = _LazyBodies(self, 0, self.tele_idx), _LazyBodies(self, 1, self.tele_idx)
 
     def _clip_of(self, f: torch.Tensor) -> torch.Tensor:
         return torch.searchsorted(self.clip_start, f.reshape(-1), right=True).sub_(1).reshape(f.shape)
@@ -243,13 +370,87 @@ class MotionLib:
         return buf[slot.reshape(-1), loc.reshape(-1)].reshape((*f.shape, *buf.shape[2:]))
 
     def _page_in(self, cid: int, slot: int | None = None) -> int:
-        if int(self._clip_slot[cid]) >= 0:
-            return int(self._clip_slot[cid])
+        hit = self._clip_slot_h[cid] if getattr(self, "_clip_slot_h", None) is not None else int(self._clip_slot[cid])
+        if hit >= 0:
+            return hit
         if slot is None:
             slot = int(self._slot_tick.argmin().item())
             old = int(self._slot_clip[slot])
             if old >= 0:
                 self._clip_slot[old] = -1
+                if getattr(self, "_clip_slot_h", None) is not None:
+                    self._clip_slot_h[old] = -1
+        self._commit_cpu(slot, cid, self._cpu_clip(cid))
+        return slot
+
+    def _open_kin(self) -> None:
+        """File descriptors for the packed qpos and, once bound, the human arrays. pread is thread-safe on these."""
+        import numpy.lib.format as fmt
+
+        def _base(path: str) -> int:
+            with open(path, "rb") as f:
+                fmt.read_magic(f)
+                fmt.read_array_header_1_0(f)
+                return f.tell()
+
+        if getattr(self, "_kin_fd", None) is None:
+            qpath = str(self._pack.filename)
+            self._kin_fd = [os.open(qpath, os.O_RDONLY), -1, -1, _base(qpath), 0, 0]
+        if self._kin_fd[1] < 0 and getattr(self, "_soma", None) is not None:
+            sp, sq = str(self._soma.filename), str(self._soma_quat.filename)
+            self._kin_fd[1] = os.open(sp, os.O_RDONLY)
+            self._kin_fd[2] = os.open(sq, os.O_RDONLY)
+            self._kin_fd[4] = _base(sp)
+            self._kin_fd[5] = _base(sq)
+
+    def _bake_clips(self, cids: list[int], qpos: bool = True, soma: bool = False):
+        """Fused read plus kinematics for many clips. None when the Rust library or the pack is absent."""
+        pack = getattr(self, "_pack", None)
+        if not cids or not pagekin.available() or pack is None or not hasattr(pack, "filename"):
+            return None
+        if soma and getattr(self, "_soma", None) is None:
+            return None
+        self._open_kin()
+        if soma:
+            self._ensure_human_basis()
+            pagekin.set_basis(self._human_rx_np, self._human_rb_np)
+        q_frames, s_frames, lens = [], [], []
+        pad = self._pad
+        joints = int(self._c_q.shape[-1])
+        for cid in cids:
+            a, b = int(self._off[cid]), int(self._off[cid + 1])
+            n = min(b - a, pad)
+            if soma:
+                sf = int(self._soma_off_h[cid])
+                if cid + 1 < len(self._soma_off_h):
+                    sn = int(self._soma_off_h[cid + 1]) - sf
+                    if 0 <= sn < n:
+                        raise RuntimeError(f"soma clip {cid} has {sn} frames, qpos cache wants {n}")
+            else:
+                sf = 0
+            q_frames.append(a)
+            s_frames.append(sf)
+            lens.append(n)
+        workers = _page_threads()
+        fdq, fds, fdu, qb, sb, ub = self._kin_fd
+        raw = pagekin.bake_pread(
+            fdq, fds, fdu, qb, sb, ub, q_frames, s_frames, lens, joints,
+            workers=workers, soma=soma, qpos=qpos,
+        )
+        baked = []
+        for row in raw:
+            cpu = {"n": row["n"]}
+            for k, v in row.items():
+                if k != "n":
+                    cpu[k] = torch.from_numpy(v)
+            baked.append(cpu)
+        return baked
+
+    def _cpu_clip(self, cid: int) -> dict:
+        """Kinematics of one clip on the CPU, including the baked human root when that cache exists."""
+        baked = self._bake_clips([cid], soma=getattr(self, "_c_soma", None) is not None)
+        if baked is not None:
+            return baked[0]
         p, quat, j, src_fps = self._clip_arrays(cid)
         p, quat, j = (torch.as_tensor(x, dtype=torch.float32) for x in (p, quat, j))
         if abs(float(src_fps) * CONTROL_DT - 1.0) >= 1e-6:
@@ -272,22 +473,46 @@ class MotionLib:
             w[0] = so3_log(R[1] @ R[0].T) / CONTROL_DT
             w[-1] = so3_log(R[-1] @ R[-2].T) / CONTROL_DT
         Rt = R.transpose(-1, -2)
+        out = {
+            "n": n, "p": p, "R": R, "v": v, "w": w, "j": j, "qd": qd,
+            "vl": (Rt @ v.unsqueeze(-1)).squeeze(-1), "wl": (Rt @ w.unsqueeze(-1)).squeeze(-1),
+            "gz": R[:, 2, 2],
+        }
+        if getattr(self, "_c_soma", None) is not None:
+            self._ensure_human_basis()
+            a = self._soma_off_h[cid]
+            pos = np.array(self._soma[a : a + n], dtype=np.float32, copy=True)
+            quat_h = np.array(self._soma_quat[a : a + n], dtype=np.float32, copy=True)
+            if pos.shape[0] != n:
+                raise RuntimeError(f"soma clip {cid} has {pos.shape[0]} frames, qpos cache wants {n}")
+            local, Rz = self._bake_human_np(pos, quat_h)
+            out["soma"] = torch.from_numpy(local)
+            out["sR"] = torch.from_numpy(Rz)
+        return out
+
+    def _commit_cpu(self, slot: int, cid: int, cpu: dict) -> None:
+        n = cpu["n"]
         sl = slice(0, n)
-        d = self.device
-        self._c_root_p[slot, sl] = p.to(d)
-        self._c_root_R[slot, sl] = R.to(d)
-        self._c_root_v[slot, sl] = v.to(d)
-        self._c_root_w[slot, sl] = w.to(d)
-        self._c_q[slot, sl] = j.to(d)
-        self._c_qd[slot, sl] = qd.to(d)
-        self._c_v_local[slot, sl] = (Rt @ v.unsqueeze(-1)).squeeze(-1).to(d)
-        self._c_w_local[slot, sl] = (Rt @ w.unsqueeze(-1)).squeeze(-1).to(d)
-        self._c_gz[slot, sl] = R[:, 2, 2].to(d)
+        self._stage(self._c_root_p[slot, sl], cpu["p"], "rp")
+        self._stage(self._c_root_R[slot, sl], cpu["R"], "R")
+        self._stage(self._c_root_v[slot, sl], cpu["v"], "rv")
+        self._stage(self._c_root_w[slot, sl], cpu["w"], "rw")
+        self._stage(self._c_q[slot, sl], cpu["j"], "q")
+        self._stage(self._c_qd[slot, sl], cpu["qd"], "qd")
+        self._stage(self._c_v_local[slot, sl], cpu["vl"], "vl")
+        self._stage(self._c_w_local[slot, sl], cpu["wl"], "wl")
+        self._stage(self._c_gz[slot, sl], cpu["gz"], "gz")
+        if "soma" in cpu:
+            self._stage(self._c_soma[slot, sl], cpu["soma"], "soma")
+            self._stage(self._c_soma_R[slot, sl], cpu["sR"], "sR")
         self._slot_clip[slot] = cid
         self._clip_slot[cid] = slot
         self._slot_tick[slot] = self._tick
+        if getattr(self, "_slot_clip_h", None) is not None:
+            self._slot_clip_h[slot] = cid
+            self._clip_slot_h[cid] = slot
+            self._slot_tick_h[slot] = self._tick
         self._dirty_slots.add(slot)
-        return slot
 
     def _clip_arrays(self, cid: int) -> MotionArrays:
         pack = getattr(self, "_pack", None)
@@ -303,33 +528,70 @@ class MotionLib:
         """Replace unused GPU slots with fresh clips drawn from the full file list."""
         if not self.paged or n <= 0:
             return
-        pinned = set()
+        keep_ids = []
         if keep is not None and keep.numel():
-            pinned.update(self._clip_of(keep).detach().unique().cpu().tolist())
-        n_files = len(self.files)
-        ticks = self._slot_tick.detach().cpu().tolist()
-        clips = self._slot_clip.detach().cpu().tolist()
-        order = sorted(range(self._n_slots), key=lambda s: ticks[s])
+            keep_ids = [int(x) for x in self._clip_of(keep).detach().unique().cpu().tolist()]
+        with probe.span("page.prepare"):
+            self.prepare_replenish(n, keep_ids)
+        with probe.span("page.commit", self.device):
+            self.commit_replenish()
+
+    def prepare_replenish(self, n: int, keep_ids: list[int]) -> None:
+        """Choose clips and build their CPU tensors. No device work, so a side thread can run it while the GPUs
+        finish the iteration."""
+        pinned = set(keep_ids)
+        order = sorted(range(self._n_slots), key=lambda s: self._slot_tick_h[s])
         self._tick += 1
-        swapped = 0
+        plan = []
+        n_files = len(self.files)
         for slot in order:
-            if swapped >= n:
+            if len(plan) >= n:
                 break
-            old = int(clips[slot])
+            old = self._slot_clip_h[slot]
             if old in pinned:
                 continue
             cid = int(torch.randint(n_files, (1,)).item())
-            if int(self._clip_slot[cid]) >= 0:
+            if self._clip_slot_h[cid] >= 0:
                 continue
             if old >= 0:
-                self._clip_slot[old] = -1
-                self._slot_clip[slot] = -1
-            self._page_in(cid, slot)
-            swapped += 1
+                self._clip_slot_h[old] = -1
+                self._slot_clip_h[slot] = -1
+            self._slot_clip_h[slot] = cid
+            self._clip_slot_h[cid] = slot
+            self._slot_tick_h[slot] = self._tick
+            plan.append((slot, cid, old))
+        cids = [cid for _, cid, _ in plan]
+        with probe.span("bake"):
+            baked = self._bake_clips(cids, soma=getattr(self, "_c_soma", None) is not None)
+            if baked is None:
+                baked = [self._cpu_clip(cid) for cid in cids]
+        self._plan = [(slot, cid, old, cpu) for (slot, cid, old), cpu in zip(plan, baked)]
+
+    def commit_replenish(self) -> None:
+        """Upload the clips ``prepare_replenish`` built. Queued on the current stream, after whatever GPU work is
+        already there."""
+        plan = getattr(self, "_plan", None) or []
+        self._async_page = True
+        self._xfer_pool()
+        try:
+            with probe.span("upload", self.device):
+                for i, (slot, cid, old, cpu) in enumerate(plan):
+                    self._swap_i = i
+                    if old >= 0:
+                        self._clip_slot[old] = -1
+                        self._slot_clip[slot] = -1
+                    self._commit_cpu(slot, cid, cpu)
+        finally:
+            self._async_page = False
+            self._plan = None
 
     def mirror_cache(self, other: "MotionLib") -> None:
         if not self.paged or other is self:
             return
+        with probe.span("mirror", self.device):
+            self._mirror_cache(other)
+
+    def _mirror_cache(self, other: "MotionLib") -> None:
         dirty = getattr(self, "_dirty_slots", None)
         if not dirty:
             other._tick = self._tick
@@ -339,8 +601,11 @@ class MotionLib:
         idx = torch.tensor(sorted(dirty), dtype=torch.long, device=self.device)
         self._dirty_slots.clear()
         idx_d = idx.to(other.device)
-        for k in ("_c_root_p", "_c_root_R", "_c_root_v", "_c_root_w", "_c_q", "_c_qd",
-                  "_c_v_local", "_c_w_local", "_c_gz"):
+        keys = ["_c_root_p", "_c_root_R", "_c_root_v", "_c_root_w", "_c_q", "_c_qd",
+                "_c_v_local", "_c_w_local", "_c_gz"]
+        if getattr(self, "_c_soma", None) is not None:
+            keys += ["_c_soma", "_c_soma_R"]
+        for k in keys:
             src = getattr(self, k)
             getattr(other, k)[idx_d] = src[idx].to(other.device)
         other._tick = self._tick
@@ -437,7 +702,11 @@ class MotionLib:
         self.tele_idx = [names.index(n) for n in (lw, rw, head)]
         lower_keys = ("thigh", "knee", "ankle", "torso", "waist")
         lower = [i for i, n in enumerate(joint_names or ()) if any(k in n for k in lower_keys)]
-        self.lower_idx = torch.tensor(lower, device=self.q.device, dtype=torch.long)
+        self.lower_idx = torch.tensor(lower, device=self.device, dtype=torch.long)
+        self.leg_idx = torch.tensor(leg_indices(joint_names or ()), device=self.device, dtype=torch.long)
+        self.human_q_idx = torch.tensor(human_joint_indices(joint_names or ()), device=self.device, dtype=torch.long)
+        self.tele_offset = torch.tensor(point_offsets((lw, rw, head)), device=self.device, dtype=torch.float32)
+        self._ensure_human_basis()
         if self.lazy_fk:
             self.kp_p, self.kp_R = _LazyBodies(self, 0, self.kp), _LazyBodies(self, 1, self.kp)
             self.tele_p, self.tele_R = _LazyBodies(self, 0, self.tele_idx), _LazyBodies(self, 1, self.tele_idx)
@@ -456,42 +725,225 @@ class MotionLib:
         fut = f.unsqueeze(-1) + torch.arange(1, K + 1, device=f.device)
         return torch.minimum(fut, end.unsqueeze(-1))
 
+    def sonic_frames(self, f: torch.Tensor, K: int, skip: int) -> torch.Tensor:
+        """Frames f, f+skip, ... (K of them), clamped to the clip. Includes the current frame. Shape (B, K)."""
+        end = self.clip_end[self.clip_id[f]]
+        fut = f.unsqueeze(-1) + torch.arange(K, device=f.device) * skip
+        return torch.minimum(fut, end.unsqueeze(-1))
+
     def goal_joint_dim(self, K: int) -> int:
-        return K * (3 + 6 + 3 + 3 + 2 * self.q.shape[-1])
+        """Per SONIC frame: joint position, unscaled joint velocity, root 6D."""
+        return K * (2 * self.q.shape[-1] + 6)
 
     def goal_tele_dim(self, K: int) -> int:
-        """Per frame: lower-body q, qd, 3 point pose (pos + 6D), root orientation 6D."""
-        return K * (2 * len(self.lower_idx) + 3 * 9 + 6)
+        """12 leg joints, position then velocity, over the 0.1 s grid, plus the current 3-point position and quaternion."""
+        return K * 2 * len(self.leg_idx) + 3 * 3 + 3 * 4
+
+    def goal_human_dim(self, K: int) -> int:
+        """Per frame: 26 root-local points, root 6D, then the distal arm joint positions. No point velocity."""
+        n = len(getattr(self, "human_q_idx", ()))
+        return K * (HUMAN_JOINTS * 3 + 6 + n)
 
     def goal_joint(self, f: torch.Tensor, K: int) -> torch.Tensor:
-        """Full-body reference: root motion and every joint, K future frames. SONIC's g1 encoder input, on RPO."""
-        fut = self.future_frames(f, K)
-        H = yaw_mat(self.root_R[f])
-        Ht = H.transpose(-1, -2).unsqueeze(1)
-        dp = mv3(Ht, self.root_p[fut] - self.root_p[f].unsqueeze(1))
-        rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
-        feats = torch.cat(
-            (dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1
-        )
-        return feats.reshape(f.shape[0], -1)
+        """SONIC's G1 encoder, on this robot's joints.
+
+        Ten frames at 0.1 s starting at the current frame. Each frame is q, qd in rad/s (not scaled), and the
+        reference root orientation in the current reference root's frame (6D). SONIC's root term is relative to
+        the live robot; this one is not. SONIC also reshapes the position-then-velocity concatenation so one
+        slot mixes two frames. Each slot here is one frame.
+        """
+        fut = self.sonic_frames(f, K, SONIC_SKIP)
+        R0 = self.root_R[f].transpose(-1, -2).unsqueeze(1)
+        ori = mat_to_6d(mm3(R0, self.root_R[fut]))
+        return torch.cat((self.q[fut], self.qd[fut], ori), -1).reshape(f.shape[0], -1)
 
     def goal_teleop(self, f: torch.Tensor, K: int) -> torch.Tensor:
-        """3 points (left wrist, right wrist, head) plus lower-body joints. SONIC's teleop input, on RPO links."""
-        fut = self.future_frames(f, K)
-        H = yaw_mat(self.root_R[f])
-        Ht = H.transpose(-1, -2).unsqueeze(1)
-        Hk = Ht.unsqueeze(2)
-        p = mv3(Hk, self.tele_p[fut] - self.root_p[f][:, None, None])
-        r = mat_to_6d(mm3(Hk, self.tele_R[fut]))
-        pts = torch.cat((p, r), -1).flatten(-2)
-        root = mat_to_6d(mm3(Ht, self.root_R[fut]))
-        idx = self.lower_idx
-        q = self.q[fut][..., idx]
-        qd = self.qd[fut][..., idx] * 0.1
-        return torch.cat((q, qd, pts, root), -1).reshape(f.shape[0], -1)
+        """SONIC's teleop encoder, without the robot-relative root term.
+
+        Leg joints (12, SONIC order, no waist) are position for every 0.1 s frame, then unscaled velocity the
+        same way. The 3 points are the current frame only, in the reference root's full orientation, as a
+        position and a quaternion. Point velocity is not included.
+        """
+        fut = self.sonic_frames(f, K, SONIC_SKIP)
+        idx = self.leg_idx
+        q = self.q[fut][..., idx].reshape(f.shape[0], -1)
+        qd = self.qd[fut][..., idx].reshape(f.shape[0], -1)
+        off = self.tele_offset
+        p = self.tele_p[f] + mv3(self.tele_R[f], off)
+        R0 = self.root_R[f].transpose(-1, -2).unsqueeze(1)
+        p = mv3(R0, p - self.root_p[f][:, None, :])
+        quat = mat_to_quat(mm3(R0, self.tele_R[f]))
+        return torch.cat((q, qd, p.reshape(f.shape[0], -1), quat.reshape(f.shape[0], -1)), -1)
+
+    def token_goals(self, f: torch.Tensor, K: int):
+        """Joint, teleop, and (when packed) human encoder inputs.
+
+        Joint and teleop are the compiled encoders. The human vector reads baked root-local points and only
+        forms the window-relative 6D, so the quaternion conversion stays out of the training graph.
+        """
+        # goal_joint / goal_teleop stay compiled on their own. Fusing them into one compiled
+        # function retraces the kinematics and does not finish in a normal startup.
+        joint = self.goal_joint(f, K)
+        tele = self.goal_teleop(f, K)
+        human = self.goal_human(f, K) if self.has_human else None
+        return joint, tele, human
+
+    def goal_human(self, f: torch.Tensor, K: int) -> torch.Tensor:
+        """SONIC's SOMA encoder on the 26 NOVA points.
+
+        Ten frames at 0.02 s from the current frame. The hips quaternion is turned Y-up to Z-up and then
+        multiplied by the BVH base (SONIC ``remove_bvh_base_rot``). Each point is rotated by that frame's
+        corrected root. The root 6D is relative to the current frame, so frame 0 is the identity. SONIC's root
+        6D is relative to the live robot. Distal arm joint positions (6 wrists, or 4 elbow joints on RPO) are
+        appended on the same grid, positions only.
+        """
+        if not self.has_human:
+            raise RuntimeError("no .pm_soma.npy for this motion library")
+        fut = self.sonic_frames(f, K, SMPL_SKIP)
+        if getattr(self, "_c_soma_R", None) is not None:
+            local = self._gather("_c_soma", fut)
+            Rz = self._gather("_c_soma_R", fut)
+        else:
+            rows = self._soma_rows(fut).detach().cpu().numpy()
+            pos = torch.as_tensor(np.array(self._soma[rows], dtype=np.float32), device=f.device)
+            quat = torch.as_tensor(np.array(self._soma_quat[rows], dtype=np.float32), device=f.device)
+            Rz = self._human_root(quat)
+            local = mv3(Rz.transpose(-1, -2).unsqueeze(-3), pos)
+        R0 = Rz[:, :1].transpose(-1, -2)
+        ori = mat_to_6d(mm3(R0, Rz))
+        q = self.q[fut][..., self.human_q_idx]
+        return torch.cat((local.flatten(-2), ori, q), -1).reshape(f.shape[0], -1)
+
+    def _human_root(self, quat: torch.Tensor) -> torch.Tensor:
+        """Y-up hips quaternion to the Z-up root SONIC uses for SOMA: Rx(+90°) then the BVH base on the right."""
+        Ry = quat_to_mat(quat)
+        return mm3(mm3(self._human_rx.expand(Ry.shape), Ry), self._human_rb.expand(Ry.shape))
+
+    def _soma_rows(self, f: torch.Tensor) -> torch.Tensor:
+        c = self.clip_id[f]
+        return self._soma_clip_off[c] + (f - self.clip_start[c])
+
+    def _bind_soma(self) -> None:
+        """Map each clip onto .pm_soma.npy when this library is a subset of the packed dataset."""
+        self.has_human = False
+        root = _dataset_cache_dir(self.files)
+        pos_p, quat_p, off_p = root / ".pm_soma.npy", root / ".pm_soma_quat.npy", root / ".pm_qpos_off.npy"
+        motions = root / "motions"
+        if not (pos_p.is_file() and quat_p.is_file() and off_p.is_file() and motions.is_dir()):
+            return
+        off = np.load(off_p)
+        full = sorted(str(p) for p in motions.rglob("*.npz"))
+        if len(full) != len(off) - 1:
+            return
+        index = {os.path.relpath(p, motions): i for i, p in enumerate(full)}
+        try:
+            ids = [index[os.path.relpath(f, motions)] for f in self.files]
+        except KeyError:
+            return
+        self._soma = np.load(pos_p, mmap_mode="r")
+        self._soma_quat = np.load(quat_p, mmap_mode="r")
+        self._soma_clip_off = torch.tensor(off[np.asarray(ids)], dtype=torch.long, device=self.device)
+        self._soma_off_h = off[np.asarray(ids)].astype(np.int64, copy=False).tolist()
+        self.has_human = True
+        if self.paged:
+            # local points and the corrected root, computed once per cached frame. The hot path only
+            # gathers them; it does not redo the Y-up / BVH-base rotation inside the CUDA graph.
+            self._c_soma = torch.zeros(self._n_slots, self._pad, HUMAN_JOINTS, 3, device=self.device)
+            self._c_soma_R = torch.zeros(self._n_slots, self._pad, 3, 3, device=self.device)
+            slots = [int(x) for x in self._slot_clip.detach().cpu().tolist()]
+            pairs = [(slot, cid) for slot, cid in enumerate(slots) if cid >= 0]
+            t0 = time.time()
+            step = 64
+            for i in range(0, len(pairs), step):
+                chunk = pairs[i : i + step]
+                baked = self._bake_clips([c for _, c in chunk], qpos=False, soma=True)
+                if baked is None:
+                    for slot, cid in chunk:
+                        self._page_soma(cid, slot)
+                else:
+                    for (slot, _cid), cpu in zip(chunk, baked):
+                        n = cpu["n"]
+                        self._stage(self._c_soma[slot, :n], cpu["soma"], "soma")
+                        self._stage(self._c_soma_R[slot, :n], cpu["sR"], "sR")
+                done = min(i + step, len(pairs))
+                if done % 1024 < step or done == len(pairs):
+                    print(f"soma cache: filled {done}/{len(pairs)} in {time.time() - t0:.0f}s", flush=True)
+            self._dirty_slots.clear()
+
+    def _page_soma(self, cid: int, slot: int, n: int | None = None, a: int | None = None) -> None:
+        if n is None:
+            n = min(self._len_h[cid], self._pad)
+        if a is None:
+            a = self._soma_off_h[cid]
+        pos = np.array(self._soma[a : a + n], dtype=np.float32, copy=True)
+        quat = np.array(self._soma_quat[a : a + n], dtype=np.float32, copy=True)
+        if pos.shape[0] != n:
+            raise RuntimeError(f"soma clip {cid} has {pos.shape[0]} frames, qpos cache wants {n}")
+        self._ensure_human_basis()
+        local, Rz = self._bake_human_np(pos, quat)
+        self._stage(self._c_soma[slot, :n], torch.from_numpy(local), "soma")
+        self._stage(self._c_soma_R[slot, :n], torch.from_numpy(Rz), "sR")
+
+    def _xfer_pool(self) -> None:
+        """Pinned scratch for one replenish (64 clips). Reused after the iteration's device sync, so the loop does
+        not call cudaHostAlloc per tensor."""
+        if getattr(self, "_pool", None) is not None:
+            return
+        p, J = self._pad, int(self._c_q.shape[-1])
+        e = lambda *s: torch.empty(*s, pin_memory=True)  # noqa: E731
+        self._pool = [
+            {
+                "rp": e(p, 3), "R": e(p, 3, 3), "rv": e(p, 3), "rw": e(p, 3),
+                "q": e(p, J), "qd": e(p, J), "vl": e(p, 3), "wl": e(p, 3), "gz": e(p),
+                "soma": e(p, HUMAN_JOINTS, 3), "sR": e(p, 3, 3),
+            }
+            for _ in range(64)
+        ]
+
+    def _stage(self, dst: torch.Tensor, src: torch.Tensor, key: str) -> None:
+        """Copy a CPU tensor into a GPU cache slot. During replenish the copy is queued, so the host does not wait
+        for the device between clips."""
+        src = src.detach().to(dtype=dst.dtype).contiguous()
+        if not getattr(self, "_async_page", False):
+            dst.copy_(src)
+            return
+        buf = self._pool[self._swap_i][key]
+        n = src.shape[0]
+        buf[:n].copy_(src)
+        dst.copy_(buf[:n], non_blocking=True)
+
+    def _bake_human_np(self, pos: np.ndarray, quat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Root-local 26 points and the corrected root, same as ``_human_root`` then ``R.T @ points``."""
+        q = quat.astype(np.float64, copy=False)
+        q = q / np.linalg.norm(q, axis=-1, keepdims=True)
+        w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        Ry = np.stack(
+            (
+                1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
+            ),
+            axis=-1,
+        ).reshape(-1, 3, 3)
+        R = np.matmul(np.matmul(self._human_rx_np, Ry), self._human_rb_np)
+        local = np.matmul(np.swapaxes(R, -1, -2)[:, None, :, :], pos.astype(np.float64, copy=False)[..., None])
+        return local.squeeze(-1).astype(np.float32), R.astype(np.float32)
+
+    def _ensure_human_basis(self) -> None:
+        dev = torch.device(self.device)
+        if getattr(self, "_human_rx", None) is not None and self._human_rx.device == dev:
+            return
+        self._human_rx = torch.tensor(_Y_UP_TO_Z, device=self.device, dtype=torch.float32)
+        self._human_rb = quat_to_mat(torch.tensor(_BVH_BASE_WXYZ, device=self.device, dtype=torch.float32))
+        self._human_rx_np = np.asarray(_Y_UP_TO_Z, dtype=np.float64)
+        self._human_rb_np = self._human_rb.detach().float().cpu().numpy().astype(np.float64)
 
     def goal(self, f: torch.Tensor, K: int) -> torch.Tensor:
-        """Goal features from the reference only: K future frames relative to the current reference frame."""
+        """Goal features from the reference only: K future frames relative to the current reference frame.
+
+        The joint interface stays the pre-token layout (root motion, then q and qd scaled by 0.1, frames f+1..f+K).
+        The SONIC token inputs are goal_joint / goal_teleop / goal_human.
+        """
         if self.interface == "sparse5":
             fut = self.future_frames(f, K)
             H = yaw_mat(self.root_R[f])
@@ -501,7 +953,15 @@ class MotionLib:
             r = mat_to_6d(mm3(Hk, self.kp_R[fut]))
             feats = torch.cat((p[:, :, 0], r[:, :, 0], r[:, :, 1], torch.cat((p[:, :, 2:], r[:, :, 2:]), -1).flatten(-2)), -1)
             return feats.reshape(f.shape[0], -1)
-        return self.goal_joint(f, K)
+        fut = self.future_frames(f, K)
+        H = yaw_mat(self.root_R[f])
+        Ht = H.transpose(-1, -2).unsqueeze(1)
+        dp = mv3(Ht, self.root_p[fut] - self.root_p[f].unsqueeze(1))
+        rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
+        feats = torch.cat(
+            (dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1
+        )
+        return feats.reshape(f.shape[0], -1)
 
     def ref_state(self, f: torch.Tensor):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]
@@ -612,7 +1072,7 @@ def _clip_lengths(files: list[str]) -> np.ndarray:
 
 
 def _qpos_pack(files: list[str], lens: np.ndarray, dim: int) -> tuple[np.ndarray, np.ndarray, float]:
-    """One packed (N, dim) qpos table for paged loads. RAM if PM_MOTION_PRELOAD!=0, else mmap."""
+    """One packed (N, dim) qpos table for paged loads. RAM when the host has headroom, else mmap."""
     cache = _dataset_cache_dir(files)
     pack_path, off_path = cache / ".pm_qpos.npy", cache / ".pm_qpos_off.npy"
     off = np.cumsum(np.concatenate(([0], np.asarray(lens, dtype=np.int64))))
@@ -640,7 +1100,7 @@ def _qpos_pack(files: list[str], lens: np.ndarray, dim: int) -> tuple[np.ndarray
                 raise ValueError(f"{files[i]}: packed qpos expected ({int(lens[i])}, {dim}), got {q.shape}")
             mm[int(off[i]) : int(off[i + 1])] = q
 
-        workers = min(8, os.cpu_count() or 8)
+        workers = min(_page_threads(), os.cpu_count() or 8)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for i, _ in enumerate(pool.map(_fill, range(len(files)), chunksize=64)):
                 if (i + 1) % 4096 == 0 or i + 1 == len(files):
@@ -650,12 +1110,19 @@ def _qpos_pack(files: list[str], lens: np.ndarray, dim: int) -> tuple[np.ndarray
         os.replace(tmp, pack_path)
         np.save(off_path, off)
         print(f"qpos pack: wrote {pack_path} ({n * dim * 4 / (1 << 20):.0f} MB)", flush=True)
-    # Default mmap: a 6 GB RAM preload plus torch.compile OOMs a 16 GB host. PM_MOTION_PRELOAD=1 forces RAM.
-    preload = os.environ.get("PM_MOTION_PRELOAD", "0")
-    if preload == "1":
+    # 6 GB qpos in RAM used to OOM a 16 GB host together with torch.compile. With ~32 GB, preload
+    # when MemAvailable leaves a 10 GB headroom; PM_MOTION_PRELOAD=0/1 overrides. Soma stays mmap.
+    pack_gb = pack_path.stat().st_size / (1 << 30)
+    env = os.environ.get("PM_MOTION_PRELOAD")
+    if env is None:
+        preload = _host_mem_gb(available=True) > pack_gb + 10.0
+    else:
+        preload = env != "0"
+    if preload:
         t0 = time.time()
         arr = np.load(pack_path)
-        print(f"qpos pack: preloaded {arr.nbytes / (1 << 20):.0f} MB in {time.time() - t0:.1f}s", flush=True)
+        print(f"qpos pack: preloaded {arr.nbytes / (1 << 20):.0f} MB in {time.time() - t0:.1f}s "
+              f"(PM_MOTION_PRELOAD=0 to mmap)", flush=True)
     else:
         print(f"qpos pack: mmap {pack_path}", flush=True)
         arr = np.load(pack_path, mmap_mode="r")
