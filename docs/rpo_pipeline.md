@@ -123,7 +123,7 @@ HDMI=/path/to/hdmi/soma_tiny bash scripts/eval_rpo.sh logs/rpo_tiny
 ```
 
 内部顺序：`partymimic.evaluate`（写 `traj.npz`、`eval.json`）→ `tools/export_onnx.py` → `tools/play_onnx.py` → 有 ffmpeg 时 `tools/render.py`。  
-渲染已去掉 RPO MJCF 自带地面和第二层 floor 的 z-fight，并关掉 haze。
+渲染已去掉 RPO MJCF 自带地面和第二层 floor 的 z-fight，并关掉 haze。README 页顶的 [`rpo_tiny_bal.mp4`](static/videos/rpo_tiny_bal.mp4) 是 16 条 tiny、4096 env、800 iteration、约 30 分钟的关节跟踪。
 
 人体 26 点推理不要走 `play_onnx.py`（那是关节接口）。ckpt 里要有 `tok.human`，ONNX 只含 decoder：
 

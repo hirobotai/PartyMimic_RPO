@@ -1,12 +1,28 @@
 # PartyMimic_RPO
 
+**关节跟踪 · HDMI tiny 16 clip · 800 iteration · 约 30 分钟 · 4096 env · `--pipeline`**
+
+银色是策略输出的 RPO，蓝色是参考机器人。16 段各 4 秒拼成 64 秒；评估 15/16 跑完，归一化回报 0.80（失败的一条是 50 cm 下箱）。这是 `eval_rpo.sh` 的关节回放，不是把 qpos 当动作播放，也还不是下面的人体 26 点。
+
 <p align="center">
-  <img src="docs/static/rpo_sim.png" width="480" alt="RoboParty RPO in MuJoCo">
+  <a href="docs/static/videos/rpo_tiny_bal.mp4">
+    <img src="docs/static/rpo_tiny_bal.png" width="720" alt="RPO tiny 800 iterations, 4096 envs">
+  </a>
 </p>
+
+<video src="docs/static/videos/rpo_tiny_bal.mp4" controls width="720" poster="docs/static/rpo_tiny_bal.png">
+  <a href="docs/static/videos/rpo_tiny_bal.mp4">rpo_tiny_bal.mp4</a>
+</video>
 
 [hirobotai/PartyMimic_RPO](https://github.com/hirobotai/PartyMimic_RPO) 在 [PartyMimic](https://github.com/Roboparty/PartyMimic) 上训 **RoboParty RPO（23 DoF）**。
 
 训练读的是 **50 Hz HDMI qpos**，不是作者的 G1 / RP1 npz。策略侧沿用 SONIC 那套 **64 维 FSQ 运动码**：关节、遥操作、人体三条编码器，解码器和 critic 只看见量化后的码。人体这条走 **SMPL/SOMA 26 点**（髋相对、Z 朝上），用来接 Pico 一类 VR 人体，而不是把重定向后的机器人关节直接当命令播出去。
+
+上面这条 tiny 视频是 16 条 HDMI 子集、`--pipeline`、4096 环境训到 **800 步**，墙钟大约 **30 分钟**（含本次 CUDA graph 录制）。全量约 14 万条会更久。机器人网格静帧：
+
+<p align="center">
+  <img src="docs/static/rpo_sim.png" width="360" alt="RoboParty RPO in MuJoCo">
+</p>
 
 本仓库不发布策略权重、训练日志、BONES-SEED 原始动作。G1 / RP1 代码还在，没有附带的 `checkpoints/*.pt`。
 
