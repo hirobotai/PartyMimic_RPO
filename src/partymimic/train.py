@@ -1278,21 +1278,10 @@ for it in range(start_it, args.iterations):
     if args.pipeline:
         PIPE.recv_pi()
     collect(n, stats)
-    if getattr(motion, "paged", False):
-        motion.replenish(64, keep=env.f)
-        if args.pipeline:
-            motion.mirror_cache(PL["motion"])
     if PROFILE:
         torch.cuda.synchronize()
         PROF_T["collect"] += time.perf_counter() - _t
         _t = time.perf_counter()
-    for _ in range(args.wm_batches):
-        l, e8 = wm_update_g()
-    if PROFILE:
-        torch.cuda.synchronize()
-        PROF_T["wm"] += time.perf_counter() - _t
-        _t = time.perf_counter()
-    agg["wm"].append(l), agg["wm8"].append(e8)
     if POLICY_START is None and it + 1 >= args.wm_only_iters:
         POLICY_START = args.wm_only_iters
         print(f"policy updates start at iteration {POLICY_START}", flush=True)
@@ -1301,11 +1290,17 @@ for it in range(start_it, args.iterations):
         n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
         with torch.cuda.device(ldev):
             if args.pipeline:
+                # learner uses the previous actor message; this iter's collect/wm continue on cuda:0
                 PIPE.recv_actor()
                 pl, ir, gn, surv = policy_step_g()
                 PIPE.send_pi()
                 (vl,) = critic_fit_g()
             else:
+                if getattr(motion, "paged", False):
+                    motion.replenish(64, keep=env.f)
+                for _ in range(args.wm_batches):
+                    l, e8 = wm_update_g()
+                agg["wm"].append(l), agg["wm8"].append(e8)
                 pl, vl, ir, gn, surv = policy_update_g()
         if pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
@@ -1313,7 +1308,21 @@ for it in range(start_it, args.iterations):
     elif args.pipeline:
         PIPE.recv_actor()
     if args.pipeline:
+        for _ in range(args.wm_batches):
+            l, e8 = wm_update_g()
+        agg["wm"].append(l), agg["wm8"].append(e8)
+        if getattr(motion, "paged", False):
+            motion.replenish(64, keep=env.f)
+            torch.cuda.synchronize(ldev)
+            motion.mirror_cache(PL["motion"])
+        torch.cuda.synchronize(dev)
         PIPE.send_actor(n)
+    elif POLICY_START is None or it < POLICY_START:
+        if getattr(motion, "paged", False):
+            motion.replenish(64, keep=env.f)
+        for _ in range(args.wm_batches):
+            l, e8 = wm_update_g()
+        agg["wm"].append(l), agg["wm8"].append(e8)
     if PROFILE:
         torch.cuda.synchronize()
         PROF_T["pi"] += time.perf_counter() - _t

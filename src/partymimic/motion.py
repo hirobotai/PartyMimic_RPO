@@ -6,6 +6,7 @@ import glob
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Pool
 from pathlib import Path
 from typing import Callable
@@ -156,6 +157,8 @@ class MotionLib:
         p0, quat0, j0, fps0 = load_motion(files[0])
         j0 = np.asarray(j0)
         J = int(j0.shape[-1])
+        self._pack, self._off, self._pack_fps = _qpos_pack(files, lens, 7 + J)
+        self._dirty_slots: set[int] = set()
         pad = int(os.environ.get("PM_MOTION_PAD", "0")) or int(np.quantile(lens, 0.95))
         pad = int(max(64, min(pad, int(np.max(lens)), 2048)))
         bytes_f = (3 + 9 + 3 + 3 + J + J + 3 + 3 + 1) * 4
@@ -198,6 +201,7 @@ class MotionLib:
             self._page_in(cid, slot)
             if (slot + 1) % 256 == 0 or slot + 1 == n_slots:
                 print(f"motion cache: filled {slot + 1}/{n_slots} in {time.time() - t0:.0f}s", flush=True)
+        self._dirty_slots.clear()  # learner copy takes a full snapshot; later mirrors are dirty slots only
         print(f"motion cache: {len(files)} clips, {self.num_frames} frames, {n_slots} GPU slots x {pad} "
               f"({n_slots * pad * bytes_f / (1 << 20):.0f} MB)", flush=True)
 
@@ -232,7 +236,7 @@ class MotionLib:
             old = int(self._slot_clip[slot])
             if old >= 0:
                 self._clip_slot[old] = -1
-        p, quat, j, src_fps = self.load_motion(self.files[cid])
+        p, quat, j, src_fps = self._clip_arrays(cid)
         p, quat, j = (torch.as_tensor(x, dtype=torch.float32) for x in (p, quat, j))
         if abs(float(src_fps) * CONTROL_DT - 1.0) >= 1e-6:
             T_src = p.shape[0]
@@ -268,7 +272,18 @@ class MotionLib:
         self._slot_clip[slot] = cid
         self._clip_slot[cid] = slot
         self._slot_tick[slot] = self._tick
+        self._dirty_slots.add(slot)
         return slot
+
+    def _clip_arrays(self, cid: int) -> MotionArrays:
+        pack = getattr(self, "_pack", None)
+        if pack is None:
+            return self.load_motion(self.files[cid])
+        a, b = int(self._off[cid]), int(self._off[cid + 1])
+        q = np.array(pack[a:b], dtype=np.float32, copy=True)
+        fps = self._pack_fps
+        src_fps = float(fps[cid] if np.ndim(fps) else fps)
+        return q[:, :3], q[:, 3:7], q[:, 7:], src_fps
 
     def replenish(self, n: int = 64, keep: torch.Tensor | None = None) -> None:
         """Replace unused GPU slots with fresh clips drawn from the full file list."""
@@ -301,9 +316,19 @@ class MotionLib:
     def mirror_cache(self, other: "MotionLib") -> None:
         if not self.paged or other is self:
             return
-        for k in ("_slot_clip", "_slot_tick", "_clip_slot", "_c_root_p", "_c_root_R", "_c_root_v", "_c_root_w",
-                  "_c_q", "_c_qd", "_c_v_local", "_c_w_local", "_c_gz"):
+        dirty = getattr(self, "_dirty_slots", None)
+        if not dirty:
+            other._tick = self._tick
+            return
+        for k in ("_slot_clip", "_slot_tick", "_clip_slot"):
             getattr(other, k).copy_(getattr(self, k))
+        idx = torch.tensor(sorted(dirty), dtype=torch.long, device=self.device)
+        self._dirty_slots.clear()
+        idx_d = idx.to(other.device)
+        for k in ("_c_root_p", "_c_root_R", "_c_root_v", "_c_root_w", "_c_q", "_c_qd",
+                  "_c_v_local", "_c_w_local", "_c_gz"):
+            src = getattr(self, k)
+            getattr(other, k)[idx_d] = src[idx].to(other.device)
         other._tick = self._tick
         other._pad, other._n_slots = self._pad, self._n_slots
         other.paged = True
@@ -513,14 +538,16 @@ def _hdmi_len(path: str) -> int:
         return int(np.asarray(q).shape[0])
 
 
-def _clip_lengths(files: list[str]) -> np.ndarray:
+def _dataset_cache_dir(files: list[str]) -> Path:
     root = Path(files[0]).resolve()
     for p in root.parents:
         if (p / "motions").is_dir() or (p / "manifest.json").is_file():
-            cache = p / ".pm_clip_len.npy"
-            break
-    else:
-        cache = Path(files[0]).resolve().parent / ".pm_clip_len.npy"
+            return p
+    return Path(files[0]).resolve().parent
+
+
+def _clip_lengths(files: list[str]) -> np.ndarray:
+    cache = _dataset_cache_dir(files) / ".pm_clip_len.npy"
     if cache.is_file():
         arr = np.load(cache)
         if arr.shape[0] == len(files):
@@ -529,6 +556,57 @@ def _clip_lengths(files: list[str]) -> np.ndarray:
         lens = np.asarray(pool.map(_hdmi_len, files, chunksize=64), dtype=np.int32)
     np.save(cache, lens)
     return lens
+
+
+def _qpos_pack(files: list[str], lens: np.ndarray, dim: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """One packed (N, dim) qpos table for paged loads. RAM if PM_MOTION_PRELOAD!=0, else mmap."""
+    cache = _dataset_cache_dir(files)
+    pack_path, off_path = cache / ".pm_qpos.npy", cache / ".pm_qpos_off.npy"
+    off = np.cumsum(np.concatenate(([0], np.asarray(lens, dtype=np.int64))))
+    n = int(off[-1])
+    ok = (
+        pack_path.is_file()
+        and off_path.is_file()
+        and np.array_equal(np.load(off_path), off)
+    )
+    if ok:
+        mm = np.load(pack_path, mmap_mode="r")
+        ok = mm.ndim == 2 and mm.shape == (n, dim)
+        del mm
+    if not ok:
+        tmp = pack_path.with_suffix(".npy.tmp")
+        if tmp.exists():
+            tmp.unlink()
+        mm = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float32, shape=(n, dim))
+        t0 = time.time()
+
+        def _fill(i: int) -> None:
+            with np.load(files[i]) as z:
+                q = np.asarray(z["qpos"] if "qpos" in z.files else z["joint_pos"], dtype=np.float32)
+            if q.ndim != 2 or q.shape[1] != dim or q.shape[0] != int(lens[i]):
+                raise ValueError(f"{files[i]}: packed qpos expected ({int(lens[i])}, {dim}), got {q.shape}")
+            mm[int(off[i]) : int(off[i + 1])] = q
+
+        workers = min(8, os.cpu_count() or 8)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for i, _ in enumerate(pool.map(_fill, range(len(files)), chunksize=64)):
+                if (i + 1) % 4096 == 0 or i + 1 == len(files):
+                    print(f"qpos pack: {i + 1}/{len(files)} clips, {n} frames in {time.time() - t0:.0f}s", flush=True)
+        mm.flush()
+        del mm
+        os.replace(tmp, pack_path)
+        np.save(off_path, off)
+        print(f"qpos pack: wrote {pack_path} ({n * dim * 4 / (1 << 20):.0f} MB)", flush=True)
+    # Default mmap: a 6 GB RAM preload plus torch.compile OOMs a 16 GB host. PM_MOTION_PRELOAD=1 forces RAM.
+    preload = os.environ.get("PM_MOTION_PRELOAD", "0")
+    if preload == "1":
+        t0 = time.time()
+        arr = np.load(pack_path)
+        print(f"qpos pack: preloaded {arr.nbytes / (1 << 20):.0f} MB in {time.time() - t0:.1f}s", flush=True)
+    else:
+        print(f"qpos pack: mmap {pack_path}", flush=True)
+        arr = np.load(pack_path, mmap_mode="r")
+    return arr, off, 1.0 / CONTROL_DT
 
 
 def _gradient(x: torch.Tensor, dt: float) -> torch.Tensor:
