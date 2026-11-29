@@ -22,4 +22,4 @@ results/
 # virtual environment
 .venv/
 # rust build of the BVH packer
-tools/data/hdmi/soma_pack/target/
+tools/rpo/body/pack/target/

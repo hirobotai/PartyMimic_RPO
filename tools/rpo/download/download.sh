@@ -1,8 +1,8 @@
 #!/bin/bash
 # Download BONES-SEED motion archives for the RPO HDMI path. No tokens in this script.
-# Usage: bash tools/download_hdmi.sh [--file soma_uniform.tar.gz] [--out-dir DIR] [--source modelscope|hf] [--extract]
+# Usage: bash tools/rpo/download/download.sh [--file soma_uniform.tar.gz] [--out-dir DIR] [--source modelscope|hf] [--extract]
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../../.."
 FILE=soma_uniform.tar.gz
 OUT_DIR=${HDMI_SEED_DIR:-../any4hdmi/data/seed}
 SOURCE=modelscope
@@ -19,5 +19,5 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 1 ;;
   esac
 done
-PYTHONPATH=src ${PYTHON:-python3} tools/data/hdmi/download_seed.py \
+PYTHONPATH=src ${PYTHON:-python3} tools/rpo/download/download_seed.py \
   --file "$FILE" --out-dir "$OUT_DIR" --source "$SOURCE" --parts "$PARTS" "${EXTRACT[@]}"

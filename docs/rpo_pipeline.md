@@ -8,22 +8,24 @@
 ## 数据流
 
 ```
-BONES-SEED soma_uniform.tar.gz     许可：BONES-SEED，自行下载
-        │  tools/download_hdmi.sh
+BONES-SEED soma_uniform.tar.gz          许可：BONES-SEED，自行下载
+        │  tools/rpo/download/download.sh
         ▼
-soma_uniform/bvh/**/*.bvh          人体 BVH，120 Hz
-        │  SOMA Retargeter（本仓库外，GPU IK）
+soma_uniform/bvh/**/*.bvh               人体 BVH，120 Hz
+        │                                    │
+        │ SOMA Retargeter（本仓库外）         │ tools/rpo/body/pack
+        ▼                                    ▼
+rpo_uniform/**/*.csv                    .pm_soma.npy
+RPO 23 关节，120 Hz                     26 个人体点，和 qpos 同帧
+        │  tools/rpo/qpos/convert_rpo_soma.py
         ▼
-rpo_uniform/**/*.csv               RPO 23 关节，cm + euler deg，120 Hz
-        │  tools/data/hdmi/convert_rpo_soma.py
+hdmi/soma_uniform/                      format_version 2，qpos (T,30)，50 Hz
+        │  tools/rpo/qpos/filter_hdmi.py
         ▼
-hdmi/soma_uniform/                 format_version 2，qpos (T,30)，50 Hz
-        │  tools/data/hdmi/filter_hdmi.py
+hdmi/soma_uniform_clean/                关节相邻帧 ≤ 0.5 rad
+        │  可选 tools/rpo/qpos/make_subset.py → soma_tiny
         ▼
-hdmi/soma_uniform_clean/           关节相邻帧 ≤ 0.5 rad
-        │  可选 make_subset.py → soma_tiny（16 条，编译/冒烟）
-        ▼
-bash scripts/train_rpo.sh          --robot rpo  load_hdmi
+bash scripts/train_rpo.sh               --robot rpo  load_hdmi
         ▼
 last.pt（含 critic + optimizer）
         │  bash scripts/eval_rpo.sh
@@ -36,12 +38,14 @@ eval.json + rpo.onnx + traj.npz + rpo.mp4
 单条 BeyondMimic 风格 CSV（米、根 xyzw，例如 getup 30 Hz）：
 
 ```bash
-PYTHONPATH=src python tools/data/hdmi/convert_rpo_csv.py \
-  --source-csv /path/to/getup_supin2prone.csv \
-  --out-dir /path/to/hdmi/getup
+PYTHONPATH=src python tools/rpo/qpos/convert_rpo_csv.py \
+    --source-csv /path/to/getup_supin2prone.csv \
+    --out-dir /path/to/hdmi/getup
 ```
 
-可选、训练不用：`tools/data/hdmi_qpos_to_lean.py` 把 HDMI 改写成 lean BeyondMimic npz。
+可选、训练不用：`tools/rpo/qpos/hdmi_qpos_to_lean.py` 把 HDMI 改写成 lean BeyondMimic npz。
+
+人体 26 点不经过 SOMA。`tools/rpo/body/pack` 对 BVH 做正运动学，留髋、脊柱、头、肩臂手、腿脚共 26 个点，减掉髋、改成米和 Z 朝上，再按和 `qpos` 同一套 120→50 Hz 插值。结果是数据集根目录的 `.pm_soma.npy`（N, 26, 3）和 `.pm_soma_quat.npy`（N, 4），行号用现成的 `.pm_qpos_off.npy`。Python 对照脚本是 `tools/rpo/body/extract_soma_bvh.py`。
 
 ## 机器人文件（本仓库）
 
@@ -63,7 +67,7 @@ G1 / RP1 的 **代码和资源仍在**（`src/partymimic/g1*`、`rp1`）。去�
 先在 [BONES-SEED](https://huggingface.co/datasets/bones-studio/seed) 接受许可。默认走 ModelScope，脚本不打印跳转链接。Hugging Face 用 `--source hf`，在自己终端 `hf auth login`，不要把密钥写进文件。
 
 ```bash
-bash tools/download_hdmi.sh --file soma_uniform.tar.gz --out-dir /path/to/seed --extract
+bash tools/rpo/download/download.sh --file soma_uniform.tar.gz --out-dir /path/to/seed --extract
 ```
 
 更细的源、体积、`g1.tar.gz`：[`docs/hdmi.md`](hdmi.md)。
@@ -73,15 +77,15 @@ BVH → RPO CSV 用 SOMA Retargeter，不在这个 git 里。CSV 表头在帧号
 ## 转 HDMI、过滤、抽子集
 
 ```bash
-PYTHONPATH=src python tools/data/hdmi/convert_rpo_soma.py \
+PYTHONPATH=src python tools/rpo/qpos/convert_rpo_soma.py \
   --csv-dir /path/to/rpo_uniform_csv \
   --out-dir /path/to/hdmi/soma_uniform
 
-PYTHONPATH=src python tools/data/hdmi/filter_hdmi.py \
+PYTHONPATH=src python tools/rpo/qpos/filter_hdmi.py \
   --src /path/to/hdmi/soma_uniform \
   --out /path/to/hdmi/soma_uniform_clean
 
-PYTHONPATH=src python tools/data/hdmi/make_subset.py \
+PYTHONPATH=src python tools/rpo/qpos/make_subset.py \
   --src /path/to/hdmi/soma_uniform_clean \
   --out /path/to/hdmi/soma_tiny --n 16
 ```

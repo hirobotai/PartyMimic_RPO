@@ -24,10 +24,10 @@ ModelScope is the default (no login in the script). Hugging Face is gated: accep
 
 ```bash
 # ~42 GB BVH archive, 8-way Range download, resume-safe parts
-bash tools/download_hdmi.sh --file soma_uniform.tar.gz --out-dir /path/to/seed --extract
+bash tools/rpo/download/download.sh --file soma_uniform.tar.gz --out-dir /path/to/seed --extract
 
 # Hugging Face instead of ModelScope
-bash tools/download_hdmi.sh --file soma_uniform.tar.gz --out-dir /path/to/seed --source hf --extract
+bash tools/rpo/download/download.sh --file soma_uniform.tar.gz --out-dir /path/to/seed --source hf --extract
 ```
 
 After extract you should have `/path/to/seed/soma_uniform/bvh/**/*.bvh` (~142k clips). Keep the tar if you want to re-extract; it is not needed at train time.
@@ -43,7 +43,7 @@ Expected CSV header after the frame index and 6 root columns: the names in `src/
 ## CSV → HDMI npz (this repo)
 
 ```bash
-PYTHONPATH=src python tools/data/hdmi/convert_rpo_soma.py \
+PYTHONPATH=src python tools/rpo/qpos/convert_rpo_soma.py \
   --csv-dir /path/to/rpo_uniform_csv \
   --out-dir /path/to/hdmi/soma_uniform
 ```
@@ -53,12 +53,14 @@ Writes `out-dir/manifest.json` (`format_version` 2, `timestep` 0.02) and `out-di
 Single BeyondMimic-style CSV (meters, root xyzw), e.g. getup at 30 Hz:
 
 ```bash
-PYTHONPATH=src python tools/data/hdmi/convert_rpo_csv.py \
+PYTHONPATH=src python tools/rpo/qpos/convert_rpo_csv.py \
   --source-csv /path/to/getup_supin2prone.csv \
   --out-dir /path/to/hdmi/getup
 ```
 
-Optional remux to lean BeyondMimic npz (not used for RPO train): `tools/data/hdmi_qpos_to_lean.py`.
+Optional remux to lean BeyondMimic npz (not used for RPO train): `tools/rpo/qpos/hdmi_qpos_to_lean.py`.
+
+Human 26-point pack (same frames as `qpos`, no second retarget): `tools/rpo/body/pack`. See [`rpo_pipeline.md`](rpo_pipeline.md).
 
 ## Robot description (in this repo)
 
@@ -87,4 +89,6 @@ rpo_uniform/*.csv          # SOMA Retargeter output, 120 Hz RPO
 hdmi/soma_uniform/
   manifest.json            # format_version 2, qpos_dim 30, timestep 0.02
   motions/**/*.npz         # qpos (T, 30) 50 Hz  →  PartyMimic --motion_dir
+  .pm_soma.npy             # optional (N, 26, 3) body points, same row order
+  .pm_soma_quat.npy        # optional (N, 4) hips quat wxyz
 ```

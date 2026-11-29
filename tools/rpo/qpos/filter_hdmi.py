@@ -2,7 +2,7 @@
 
 This is the local soma_uniform_clean rule. Copies passing npz (skip-if-exists).
 
-  PYTHONPATH=src python tools/data/hdmi/filter_hdmi.py \
+  PYTHONPATH=src python tools/rpo/qpos/filter_hdmi.py \
     --src /path/to/hdmi/soma_uniform --out /path/to/hdmi/soma_uniform_clean
 """
 
@@ -17,7 +17,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parents[2] / "src"))
+sys.path.insert(0, str(HERE.parents[3] / "src"))
 
 from qpos_io import QPOS_DIM, write_hdmi_manifest  # noqa: E402
 

@@ -2,7 +2,7 @@
 
 Does not import any4hdmi or mimic-lite. PartyMimic trains on the result with load_hdmi.
 
-  PYTHONPATH=src python tools/data/hdmi/convert_rpo_soma.py \
+  PYTHONPATH=src python tools/rpo/qpos/convert_rpo_soma.py \
     --csv-dir /path/to/rpo_uniform_csv \
     --out-dir /path/to/hdmi/soma_uniform
 """
@@ -18,7 +18,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parents[2] / "src"))
+sys.path.insert(0, str(HERE.parents[3] / "src"))
 
 from partymimic.rpo.rpo_constants import JOINT_NAMES  # noqa: E402
 from qpos_io import QPOS_DIM, resample_qpos, save_qpos_npz, write_hdmi_manifest  # noqa: E402

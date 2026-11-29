@@ -2,7 +2,7 @@
 
 Default source fps is 30 (getup). Output is 50 Hz HDMI that PartyMimic load_hdmi reads.
 
-  PYTHONPATH=src python tools/data/hdmi/convert_rpo_csv.py \
+  PYTHONPATH=src python tools/rpo/qpos/convert_rpo_csv.py \
     --source-csv /path/to/getup_supin2prone.csv \
     --out-dir /path/to/hdmi/getup
 """
@@ -17,7 +17,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parents[2] / "src"))
+sys.path.insert(0, str(HERE.parents[3] / "src"))
 
 from qpos_io import QPOS_DIM, resample_qpos, save_qpos_npz, write_hdmi_manifest  # noqa: E402
 

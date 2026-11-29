@@ -3,7 +3,7 @@
 Source is already 50 Hz, qpos (T, 30) = root xyz + wxyz + 23 RPO joints.
 No resample, no MuJoCo FK. PartyMimic load_npz only needs pelvis (body 0) + joint_pos.
 
-  python tools/data/hdmi_qpos_to_lean.py \
+  python tools/rpo/qpos/hdmi_qpos_to_lean.py \
     --src /path/to/hdmi/soma_uniform \
     --out /path/to/hdmi/soma_uniform_bm \
     --workers 32

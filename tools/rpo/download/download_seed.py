@@ -3,8 +3,8 @@
 No tokens are read from this file. Hugging Face gated access: run `hf auth login` in your own shell
 if you use --source hf. ModelScope is the default (no login in this script).
 
-  python tools/data/hdmi/download_seed.py --file soma_uniform.tar.gz --out-dir /path/to/seed
-  python tools/data/hdmi/download_seed.py --file soma_uniform.tar.gz --out-dir /path/to/seed --extract
+  python tools/rpo/download/download_seed.py --file soma_uniform.tar.gz --out-dir /path/to/seed
+  python tools/rpo/download/download_seed.py --file soma_uniform.tar.gz --out-dir /path/to/seed --extract
 """
 
 from __future__ import annotations

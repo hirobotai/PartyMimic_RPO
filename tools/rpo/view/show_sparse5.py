@@ -1,8 +1,8 @@
 """Show RPO sparse5 keypoints in MuJoCo: pelvis, torso/head, both arm ends, both ankles.
 
 Usage:
-  MUJOCO_GL=egl PYTHONPATH=src python tools/show_rpo_sparse5.py --out logs/rpo_sparse5_kps
-  DISPLAY=:0 python tools/show_rpo_sparse5.py --viewer
+  MUJOCO_GL=egl PYTHONPATH=src python tools/rpo/view/show_sparse5.py --out logs/rpo_sparse5_kps
+  DISPLAY=:0 python tools/rpo/view/show_sparse5.py --viewer
 """
 
 from __future__ import annotations

@@ -11,10 +11,10 @@ Writes one memmap, not one file per clip:
 
 The row offsets are the existing .pm_qpos_off.npy. Parsing the motion text is the
 cost; a GPU does not read it any faster. The bulk conversion is the Rust binary
-`tools/data/hdmi/soma_pack` (same numbers as this checker, one mmap at the end):
+`tools/rpo/body/pack` (same numbers as this checker, one mmap at the end):
 
-  cargo build --release --manifest-path tools/data/hdmi/soma_pack/Cargo.toml
-  tools/data/hdmi/soma_pack/target/release/soma_pack pack \\
+  cargo build --release --manifest-path tools/rpo/body/pack/Cargo.toml --target-dir tools/rpo/body/pack/target
+  tools/rpo/body/pack/target/release/soma_pack pack \\
     --bvh-root /path/to/bvh --qpos-root /path/to/hdmi/soma_uniform \\
     --out /path/to/hdmi/soma_uniform --threads 32
 """

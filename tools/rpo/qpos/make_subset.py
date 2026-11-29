@@ -1,8 +1,8 @@
 """Symlink N HDMI clips into a subset (smoke, or a random slice of a large library).
 
-  PYTHONPATH=src python tools/data/hdmi/make_subset.py \
+  PYTHONPATH=src python tools/rpo/qpos/make_subset.py \
     --src /path/to/hdmi/soma_uniform_clean --out /path/to/hdmi/soma_tiny --n 16
-  PYTHONPATH=src python tools/data/hdmi/make_subset.py \
+  PYTHONPATH=src python tools/rpo/qpos/make_subset.py \
     --src /path/to/hdmi/soma_uniform --out /path/to/hdmi/soma_rand --n 4096 --seed 0
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parents[2] / "src"))
+sys.path.insert(0, str(HERE.parents[3] / "src"))
 
 from qpos_io import write_hdmi_manifest  # noqa: E402
 
